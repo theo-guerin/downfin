@@ -13,27 +13,31 @@ The application should remove the manual steps of downloading large files, extra
 
 ### Target environment
 
-- Raspberry Pi 5 running Docker, alongside an existing Jellyfin container.
+- Raspberry Pi 5 running Docker, with Downfin in its own Compose deployment alongside the existing Jellyfin deployment.
 - Access over the user's home network or VPN.
-- One or more Jellyfin administrator accounts can operate Downfin.
-- Existing library directories are accessible inside both containers at `/media/movies` and `/media/series`.
+- All Jellyfin administrator accounts can view and manage all jobs.
+- The 1 TB media drive is mounted at `/mnt/media` on the host and shared with containers at `/media`. The existing library roots are `/media/movies` and `/media/series`.
+- At planning time the main system filesystem had approximately 40 GB free and the media HDD had approximately 126 GB free. The faster main filesystem is used for source downloads, with at least 10 GB kept free. Archive extraction outputs use `/media/downloads` on the media HDD. The user manually removes shows after watching them, so available media storage changes over time.
+- Jellyfin publishes TCP port `8096` and runs as UID/GID `1000:1000`. Typical input sizes are 1–10 GB per movie and 10–20 GB per season.
 - Media titles and episode names use English metadata.
 
 ## 2. First release scope
 
 | Feature | Expected behavior |
 | --- | --- |
-| Downloads | Accept a 1fichier file link and download using the instance's configured premium API key. |
+| Downloads | Accept 1fichier file links and download concurrently using the instance's configured premium API key. Retry unsuccessful transfers from the beginning. |
 | Direct videos | Import video files linked through 1fichier. |
 | Archives | Import videos from single-file ZIP, RAR, and 7z archives, including videos in nested directories. |
 | Encrypted archives | Ask the user for an archive password when required and resume processing after it is provided. |
 | Identification | Parse each video filename, search Jellyfin for matching movies or series, and automatically import confident matches. |
 | Manual review | Show suggested matches and allow the user to search again, enter metadata manually, or correct the proposed filename. |
 | Organization | Import files using the agreed Jellyfin library naming conventions. |
-| Authentication | Require a Jellyfin administrator account. |
-| Job management | Provide a dedicated management dashboard for the signed-in Jellyfin account, with ongoing downloads, live progress, queued and waiting jobs, retry and cancellation, and import history. |
+| Authentication | Require standard Jellyfin administrator login. |
+| Job management | Provide a shared administrator dashboard with ongoing downloads, live progress, queued and waiting jobs, retry, cancellation, storage usage, and import history. |
+| Storage management | Download to the faster main filesystem, preserve at least 10 GB free there, extract archives into staging on the media HDD, reserve final library capacity, defer jobs automatically when capacity is unavailable, and retain failed downloads until explicitly discarded or retried. |
+| Duplicate media | Ask the administrator whether to skip or replace each conflicting movie or episode. |
 
-The initial design also supports pasting multiple links at once, with one active job at a time. Split archives are outside the first release because the user does not use them. External subtitles are unnecessary for this collection because they are embedded in the videos. Media files are preserved as supplied, including their container format, audio tracks, and embedded subtitles.
+The initial design supports pasting multiple links, several concurrent downloads, and exactly one archive extraction at a time. The user does not require download pause or resume controls, HTTP range-based transfer resumption, split archives, multi-episode videos, absolute episode numbering, or archives mixing movies and series. External subtitles are unnecessary for this collection because they are embedded in the videos. Media files are preserved as supplied, including their container format, audio tracks, and embedded subtitles.
 
 Browsing the contents of the 1fichier account, expanding support to other download providers, and managing existing media are potential later features.
 
@@ -51,32 +55,101 @@ Browsing the contents of the 1fichier account, expanding support to other downlo
 | Filename parsing | `parse-torrent-title` | First candidate for parsing generated and release-style names. Evaluate against real filenames before committing to it. |
 | Archive extraction | 7-Zip (`7zz`) | Inspect and extract supported archives, including encrypted archives. |
 | Logging | `tracing` and `tracing-subscriber` | Structured service logs and job diagnostics. |
-| Deployment | Docker Compose | Deploy alongside the existing Jellyfin container on ARM64. |
+| Deployment | Docker Compose | Separate ARM64 deployment with a configurable Jellyfin API base URL, following Upfin. |
 
 Rust is the user's preferred language. GuessIt is a mature Python fallback if the selected Rust parser proves insufficient. The exact parser will be finalized after the filename evaluation.
 
 Relevant references: [Axum](https://docs.rs/axum/latest/axum/), [Askama](https://docs.rs/askama/latest/askama/), [tower-sessions](https://docs.rs/tower-sessions/latest/tower_sessions/), [Rust filename parser](https://docs.rs/parse-torrent-title/latest/parse_torrent_title/), [GuessIt](https://guessit-io.github.io/guessit/api/), [7-Zip for Linux](https://www.7-zip.org/download.html).
 
+### Rust coding standards
+
+Write idiomatic Rust with an emphasis on simplicity and readability. Prefer clear ownership, typed errors, and straightforward control flow. Reuse the standard library and existing project logic wherever appropriate. Add abstractions or dependencies when they solve a concrete requirement, and avoid speculative features and unnecessary layers.
+
+When initializing `Cargo.toml`, include the user's exact build profile and lint configuration below.
+
+```toml
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.debug]
+inherits = "dev"
+debug = true
+
+[profile.debug.package."*"]
+debug = true
+
+[lints.rust]
+deprecated = "warn"
+missing_debug_implementations = "warn"
+unsafe_code = "warn"
+
+[lints.clippy]
+cargo = { level = "warn", priority = -1 }
+cargo_common_metadata = "allow"
+multiple_crate_versions = "allow"
+
+nursery = { level = "warn", priority = -1 }
+
+pedantic = { level = "warn", priority = -1 }
+missing_errors_doc = "allow"
+must_use_candidate = "allow"
+
+arithmetic_side_effects = "warn"
+dbg_macro = "warn"
+indexing_slicing = "warn"
+let_underscore_must_use = "warn"
+panic = "warn"
+panic_in_result_fn = "warn"
+string_slice = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "warn"
+unimplemented = "warn"
+unreachable = "warn"
+unused_result_ok = "warn"
+unwrap_used = "warn"
+```
+
+Address lint warnings through idiomatic code when practical. Allow exceptions only for a substantive, case-specific reason, such as a false positive, a documented invariant that makes the code safe, or a genuine correctness or readability trade-off. Convenience, saving implementation effort, and merely removing a warning are insufficient reasons. Give every exception a concrete `reason` explaining why the lint is inappropriate for that case, and scope the exception appropriately. A crate-level `#![allow(..., reason = "...")]` is permitted when the rationale applies at crate level. [Rust lint reasons](https://doc.rust-lang.org/reference/attributes/diagnostics.html#lint-reasons)
+
+#### Dependency security
+
+- Evaluate the necessity, upstream provenance, maintenance status, and known security advisories of every dependency before adding or updating it. Use a maintained version suitable for the application, including for proposed dependencies listed in this plan.
+- Audit direct and transitive resolved Rust dependencies with `cargo audit` against the RustSec advisory database whenever the lockfile changes and during release verification. Include the upstream advisories for external components such as 7-Zip and the container base image in the security review.
+- Investigate relevant advisories and select a patched or otherwise appropriate alternative. Record material audit limitations or outstanding risks rather than treating an unavailable check or the absence of known advisories as a guarantee of security.
+
+The [RustSec Advisory Database](https://rustsec.org/) provides the vulnerability data used by `cargo audit`.
+
+#### Development troubleshooting
+
+Keep the user's environment intact. Investigate development and setup failures with targeted, reversible attempts grounded in the observed error. If a problem becomes difficult to resolve or requires ambiguous or potentially destructive changes to the existing system, discuss the blocker with the user before attempting those changes. Explain the error, what has been tried, and the help or information needed. Ask clarifying questions when they would prevent a costly wrong turn. Continue independent project work where practical and record unverified or blocked milestone items honestly. Follow the detailed troubleshooting guidance in [AGENTS.md](AGENTS.md#troubleshooting-and-development-environment).
+
 ## 4. Architecture
 
-One Rust application serves the web interface and runs a background worker in the same process. SQLite stores jobs so downloading and processing can continue after the browser closes and recover after an application restart.
+One Rust application serves the web interface and runs the background job scheduler and workers in the same process. SQLite stores jobs so downloading and processing can continue after the browser closes and recover after an application restart.
 
-The worker performs network requests asynchronously. Archive processing and blocking filesystem operations use appropriate subprocesses or blocking tasks so the web interface remains responsive.
+The workers perform network requests asynchronously. Archive processing and blocking filesystem operations use appropriate subprocesses or blocking tasks so the web interface remains responsive.
 
 ```mermaid
 flowchart TD
     Browser[Browser] <--> Web[Axum web server]
     Web <--> DB[(SQLite)]
     Web <--> Jellyfin[Jellyfin API]
-    Worker[Background worker] <--> DB
+    Worker[Job scheduler and workers] <--> DB
     Worker <--> Fichier[1fichier API and download servers]
     Worker <--> Jellyfin
-    Worker <--> Staging[Private download and extraction directory]
+    Worker <--> Staging[Main disk download staging]
+    Worker <--> Extracted[Media HDD extraction staging]
+    Extracted --> Library[Movies and series directories]
     Worker --> Library[Movies and series directories]
     Library --> Jellyfin
 ```
 
-Start with a single active job and a persistent queue. Jobs awaiting user interaction release the worker so other queued jobs can progress. Limit download, extraction, and metadata processing concurrency to suit the Raspberry Pi and its shared disk.
+Use a persistent job queue with separate concurrency limits for downloading and archive extraction. The proposed initial download limit is three concurrent transfers, configurable to fit the user's network and disk. Allow exactly one archive extraction at once, independently of ongoing downloads. A direct video import requires no extraction slot. Bound metadata requests and filesystem work as appropriate.
+
+Jobs awaiting user interaction or disk space release their execution slots so other eligible jobs can progress. Coordinate storage reservations and scheduling across all jobs as described in Section 6. Prioritize eligible extraction and import work when new downloads are competing with already downloaded archives for temporary storage.
 
 ### Proposed application modules
 
@@ -100,8 +173,12 @@ These are proposed responsibilities. The implementation may adjust the module bo
 ```mermaid
 flowchart TD
     A[Submit one or more 1fichier links] --> B[Queue job]
-    B --> C[Resolve download URL]
-    C --> D[Download to staging]
+    B --> C[Fetch file details]
+    C --> Z{Enough disk space?}
+    Z -->|Yes| V[Request download URL]
+    V --> D[Download to staging]
+    Z -->|No| W[Wait for space]
+    W --> Z
     D --> E{Archive or video?}
     E -->|Archive| F[Inspect archive entries]
     E -->|Video| H[Parse video filename]
@@ -112,13 +189,17 @@ flowchart TD
     Q --> H
     H --> I[Search Jellyfin]
     I --> J{Confident match?}
-    J -->|Yes| K[Plan import and extract if needed]
+    J -->|Yes| T{Import and extraction capacity available?}
     J -->|No| R[Manual review]
-    R --> K
+    R --> T
+    T -->|Yes| K[Plan import and extract if needed]
+    T -->|No| U[Wait for processing slot or space]
+    U --> T
     K --> L{Destination conflict?}
     L -->|Yes| S[Manual conflict resolution]
     L -->|No| M[Publish complete video]
-    S --> K
+    S -->|Replace confirmed| M
+    S -->|Skip| O
     M --> N[Notify Jellyfin]
     N --> O[Record result and clean up]
 ```
@@ -128,17 +209,19 @@ Each submitted link is represented by a job. Each eligible video discovered in a
 ### 5.1. Downloading
 
 1. Validate and normalize the submitted link. Only supported 1fichier file URLs are accepted.
-2. Obtain the filename and file size when available from the 1fichier API.
-3. Check available staging storage and any configured job limits.
+2. Obtain the filename and download size in bytes using `POST /file/info.cgi` before starting the transfer.
+3. Check and reserve the main filesystem's download capacity and the media HDD's expected extraction and library capacity. Defer the job if insufficient space is available.
 4. Request an authorized download URL with the instance's premium API key.
 5. Stream the response into a job-owned partial file on disk in bounded chunks.
 6. Publish the completed download to the job staging area after checking for a successful transfer and the expected size when provided.
 
-Use the premium API endpoints for file information and download token generation. Handle provider errors, expired URLs, unavailable links, rate limits, timeouts, and transient network failures. Retry transient errors with bounded backoff. Resolve a fresh authorized URL when necessary. Resume a partial download when the server supports ranges and the response can be validated against the existing partial file. Restart the transfer safely when resume validation fails.
+Use the premium API endpoints for file information and download token generation. Handle provider errors, expired URLs, unavailable links, rate limits, timeouts, and transient network failures. Retry transient errors with bounded backoff and resolve a fresh authorized URL when necessary. Partial transfers are restarted from the beginning on retry. Completed, validated staged downloads can be reused by later processing stages. The user does not use password-protected 1fichier links, so report such a link as a clear provider error if submitted accidentally. Password handling for encrypted archive contents remains supported.
 
-Each Downfin instance uses a single premium 1fichier API key supplied through the required `FICHIER_API_KEY` environment variable. All authenticated Jellyfin administrators' jobs use this shared credential. The signed-in account controls job ownership and visibility, independently of the premium 1fichier account used for downloading. Keep the key in server configuration and exclude it from per-user records, job records, and the web interface.
+Each Downfin instance uses a single premium 1fichier API key supplied through the required `FICHIER_API_KEY` environment variable. All authenticated Jellyfin administrators' jobs use this shared credential. The submitting account is recorded for attribution, and every administrator can view and manage the shared queue. Keep the key in server configuration and exclude it from per-user records, job records, and the web interface.
 
-Verify the precise API contract and range behavior early against the user's premium access. The API-based workflow is demonstrated by the [rclone 1fichier backend](https://rclone.org/fichier/) and its [implementation](https://github.com/rclone/rclone/blob/master/backend/fichier/api.go).
+The 1fichier file information response includes a `size` field for the remote object, as demonstrated by rclone's [file information request](https://github.com/rclone/rclone/blob/master/backend/fichier/api.go) and [response structure](https://github.com/rclone/rclone/blob/master/backend/fichier/structs.go). This allows Downfin to reserve the download's declared byte size before fetching its contents. When provided, also validate the HTTP download response's `Content-Length` and the actual bytes received. If the file information is unavailable, handle the error or use a reliable response length before streaming, with bounded reservation logic for genuinely unknown lengths. Verify the precise API contract, file sizes, download authorization, and error handling early against the user's premium access.
+
+For a direct video, the download size also represents the video data to import. For an archive, the file information describes the compressed archive on 1fichier. The supported media is already encoded and compressed, so an archive's contents are expected to be of a comparable size to the archive. Initially allow a conservative extra 10% above the compressed archive size for the estimated extracted contents and eventual media HDD capacity. This is a planning estimate, not a bound on decompression. Determine the total uncompressed size of the selected video entries through local archive inspection after downloading and before extracting, and adjust the HDD reservation to those actual sizes. Keep accounting for the downloaded archive on the main disk while extracted files are present on the HDD.
 
 ### 5.2. Archive inspection and extraction
 
@@ -148,8 +231,9 @@ Use the 7-Zip command-line tool installed in the container. It supports the requ
 - Select regular video entries based on supported extensions and archive entry types. Initial supported video extensions should cover common files such as `.mkv`, `.mp4`, `.avi`, `.mov`, `.m4v`, `.mpg`, `.mpeg`, `.ts`, and `.webm`, regardless of case.
 - Ignore unrelated files such as text documents, artwork, and external subtitles. Treat ambiguous video extras or samples conservatively and show their outcome in the job details.
 - Treat archive filenames and entry paths as untrusted input. Extract selected content to controlled staging paths rather than letting an archive determine library paths.
-- Check declared uncompressed sizes, entry count, and available disk space. Enforce limits during extraction as well.
-- Where practical, extract selected videos in a single pass so solid RAR and 7z archives are processed efficiently.
+- Check declared uncompressed sizes, entry count, and available disk space. Acquire the extraction slot and sufficient disk reservation before starting extraction, then enforce limits during processing.
+- Read the downloaded archive directly from the main disk and write extracted video content and archive-tool scratch files to a job-owned directory under `/media/downloads` on the media HDD. This separates network download writes from archive extraction writes and places extracted video files on the same filesystem as their final library paths.
+- Extract eligible selected videos in a single pass whenever practical, particularly for solid RAR and 7z archives. Keep the extraction working area outside Jellyfin's indexed directories. After a video is validated, publish it through a same-filesystem move to the library. Keep the original archive on the main disk until its items have been imported or explicitly resolved.
 - For an encrypted archive, transition the job to `waiting_for_password`. Ask the user for a password and retry inspection or extraction with the existing downloaded archive. A rejected password returns the job to the same waiting state. Passwords must be excluded from persistent history and logs.
 - Distinguish invalid or corrupt archives, unsupported formats, failed integrity checks, and insufficient disk space from a missing password whenever the extractor provides enough information.
 
@@ -177,9 +261,31 @@ The parser should extract these fields from the example.
 
 A movie such as `The.Matrix.1999.1080p.BluRay.x265.mkv` should produce its title and release year. Support typical separators, quality and language suffixes, resolution and codec tags, and common episode conventions such as `S05E01` and `5x01`.
 
-The parser only supplies clues. Jellyfin metadata resolves the canonical identity. A missing year, unusual numbering, a generic filename, or conflicting parsing results may require manual review. Route multi-episode files, absolute episode numbering, and other uncommon forms to review when the parser cannot represent them accurately. Never discard an episode number silently.
+The parser only supplies clues. Jellyfin metadata resolves the canonical identity. A missing year, unusual numbering, a generic filename, or conflicting parsing results may require manual review. Absolute episode numbering and multi-episode files are outside the normal first-release workflow because the user does not have them. Route unexpected numbering or unexpected mixed-content archives to review when the parser cannot represent them accurately. Never discard an episode number silently.
 
-Build a representative filename corpus during the first milestone. In particular, include the user's multilingual release-style tags, remakes with the same title, titles containing numbers, complete season packs, and filenames without years.
+#### Initial filename corpus
+
+Use the user's supplied examples below as parser fixtures. These are filename parsing expectations and search hints, with canonical English names obtained from Jellyfin.
+
+| Series filename | Expected search title or hint | Year hint | Season / episode |
+| --- | --- | --- | --- |
+| `Game.of.Thrones.S05E02.MULTi.VFi.1080p.HDLight.AC3.5.1.H265-TARDiS.mkv` | Game of Thrones | — | S05E02 |
+| `Star.Wars.Andor.S02E09.MULTi.VFi.1080p.WEBRip.EAC3.5.1.H265-TARDiS.mkv` | Star Wars Andor, with Andor as an alternate query if needed | — | S02E09 |
+| `Carrie.S01E02.MULTi.VF2.1080p.WEB.H265-GL0P.mkv` | Carrie | — | S01E02 |
+| `Desperate.Housewives.S02E02.MULTi.VFi.1080p.WEBRip.AC3.5.1.H265-TARDiS.mkv` | Desperate Housewives | — | S02E02 |
+| `The.Last.of.Us.S02E02.MULTi.VFF.1080p.WEBrip.EAC3.5.1.x265-TyHD.mkv` | The Last of Us | — | S02E02 |
+| `The.Paper.2025.S01E03.VOSTFR.FANSUB.1080p.WEBrip.EAC3.5.1.x265-TyHD.mkv` | The Paper | 2025 | S01E03 |
+| `The.Simpsons.S06E11.MULTi.1080p.WEB-DL.x265-STEGNER.mkv` | The Simpsons | — | S06E11 |
+
+| Movie filename | Expected search title or hint | Year hint |
+| --- | --- | --- |
+| `Home Alone (1990) Hybrid MULTi VFI 2160p 10bit 4KLight DV HDR10Plus BluRay DDP 5.1 x265-QTZ.mkv` | Home Alone | 1990 |
+| `Avengers.Infinity.War.2018.MULTI.VFF.1080p.10bits.BluRay.x265.AC3-GWEN.mkv` | Avengers Infinity War | 2018 |
+| `Le Seigneur des Anneaux La Communauté de l'Anneau Version Longue MULTi VFF 1080p 10bit HDLight BluRay x265 HE-AAC 5.1-MM91.mkv` | Le Seigneur des Anneaux La Communauté de l'Anneau, with Version Longue recognized as an edition hint | — |
+| `Le Voyage de Chihiro (Sen to Chihiro no kamikakushi) (2001) MULTI VFF 1080p 10bit Bluray EAC3 5.1 x265-ASKO.mkv` | Le Voyage de Chihiro, with alternate title Sen to Chihiro no kamikakushi | 2001 |
+| `Spider.Man.Across.The.Spider.Verse.2023.MULTI.VFF.1080p.10bit.WEBRip.6CH.x265.HEVC-FERVEX.mkv` | Spider Man Across The Spider Verse | 2023 |
+
+These examples demonstrate the need to recognize language flags such as MULTi, VFi, VF2, VFF, and VOSTFR, release-group suffixes, resolution and codec tags, edition hints, accents, and translated or alternate titles. Search using the original parsed title and useful alternative title hints while requesting English result metadata. Treat a translated title or missing year that produces competing candidates as a review case. Extend the corpus with synthetic remakes, ambiguous names, titles containing numbers, and generic filenames during validation.
 
 ### 5.4. Jellyfin metadata integration
 
@@ -257,9 +363,13 @@ The resulting media library could look like this.
 
 If Jellyfin has already identified the movie or series, use the existing corresponding directory within the configured library to avoid creating duplicate folders, including its existing season folder if appropriate. Sanitize titles and other filename components consistently, handle filesystem length limits, and validate the final destination against the correct configured root.
 
-Check for an existing media identity and destination conflict before import, including files with a different video extension. Existing media must never be overwritten automatically. Pause for review when a conflict requires a decision. A policy for replacing or retaining multiple versions can be added if the user requests it.
+Check for an existing media identity and destination conflict before import, including files with a different video extension. Present the existing media path and the proposed new file, including available size and format details, and ask an administrator to skip or replace it. Skip records an explicit skipped outcome. Replacement requires explicit confirmation for the particular existing file and must recheck the conflict immediately before publication.
 
-Complete the video in a staging location before publishing it. Use a collision-safe atomic move on the same filesystem when possible. For cross-filesystem imports, write to a temporary file on the destination filesystem, verify the completed copy, and publish it atomically. Keep incomplete files outside the visible Jellyfin library or in a form that Jellyfin will ignore.
+Complete and validate the video in its staging location before publication. Extracted videos in `/media/downloads` are on the same media HDD filesystem as their final library destinations in the intended deployment. Publish them using a collision-safe atomic move, avoiding another full-sized copy. The move changes the file's location without adding another copy's worth of disk usage.
+
+Direct videos downloaded to the main disk use a cross-filesystem import. Copy the completed file sequentially to a job-owned temporary filename beside its final library destination, verify the completed copy, then publish it atomically without exposing partial videos to Jellyfin. Remove the main-disk copy after confirmed publication. Use the same safe cross-filesystem procedure if the configured extraction and library paths are on different filesystems.
+
+For a confirmed replacement, reserve enough storage to keep the valid old file and the complete new file until publication succeeds. Record replacement intent and preserve the original until the new file is fully staged and validated. Use an atomic replacement or a recoverable publication sequence appropriate to the existing and new paths, including when the extension changes. Remove the old version only as part of the confirmed replacement after the new video is ready. Protect a concurrently changed destination and reconcile interrupted replacements safely.
 
 After the final file is published, record the imported path and notify Jellyfin through its library update API. A notification failure is recorded separately from file import failure, and can be retried without copying the media again. Successful imports remain successful even if Jellyfin's indexing takes additional time.
 
@@ -271,8 +381,9 @@ References: [Jellyfin movie naming](https://jellyfin.org/docs/general/server/med
 
 | State | Meaning |
 | --- | --- |
-| Queued | The job is waiting for an available worker. |
+| Queued | The job is waiting for an available download or processing slot. |
 | Resolving | Fetching file details and a premium download URL. |
+| Waiting for space | The next step lacks sufficient storage capacity and will be reconsidered automatically when space becomes available. |
 | Downloading | Streaming the file into staging. |
 | Inspecting | Determining the input format and identifying eligible archive entries. |
 | Identifying | Parsing filenames, querying Jellyfin, and resolving candidates. |
@@ -284,7 +395,29 @@ References: [Jellyfin movie naming](https://jellyfin.org/docs/general/server/med
 | Failed | A failure prevented the job from progressing and is recorded with its stage and error. |
 | Cancelled | An administrator has stopped the job. |
 
-An individual item should track its own identification and import outcome so jobs containing several videos can display partial success. Jobs waiting for a password or review yield the worker. They become eligible for background processing again when the user submits the required input.
+An individual item should track its own identification and import outcome so jobs containing several videos can display partial success. Jobs waiting for a password, review, or disk space release their execution slots. They become eligible for background processing again when the required input or capacity is available.
+
+### Storage-aware scheduling
+
+The host media volume has 1 TB of capacity and is an HDD. The user reported approximately 126 GB free on this volume and 40 GB free on the separate, faster main filesystem at planning time. Keep downloads, archives, and partial network transfers on the main filesystem. The media HDD holds extraction outputs and extractor scratch files under `/media/downloads`, along with the final videos in Jellyfin's library directories. Typical archive inputs range from 1–10 GB for a movie and 10–20 GB for a season. Free-space measurements are snapshots, and the scheduler must always use current availability for both filesystems.
+
+A 20 GB season archive with a provisional 22 GB extraction estimate requires approximately 20 GB of main-disk staging capacity and 22 GB of media HDD capacity, plus filesystem safety reserves and any additional bounded extractor working overhead. The source archive and extraction output coexist on different volumes until publication completes. With 40 GB currently free and the mandatory 10 GB main-disk reserve, about 30 GB is available for the source downloads and their other main-disk requirements. Concurrent transfers are limited by this capacity as well as the configured download slots.
+
+The scheduler must account for concurrent jobs collectively. Checking free space independently for each job creates a race in which multiple downloads can all pass the check against the same available capacity and collectively exhaust the drive.
+
+- Measure real filesystem availability for the main-disk download staging and media HDD extraction and library roots before admitting a job and again before each write-heavy stage.
+- Enforce at least 10 GB of free main-filesystem space at all times. Keep the media HDD's minimum free-space reserve separately configurable, with the previously proposed initial default of 20 GB. Active job reservations are additional to these floors.
+- Maintain coordinated reservations per filesystem for bytes that active operations still need to write. Account for existing staged files through measured disk usage and avoid counting their occupied bytes twice. Resolve competing admissions atomically in the scheduler.
+- For an incoming job, reserve the exact declared download size on the main filesystem and the estimated resulting video size on the HDD. Use the same size for a direct video, and provisionally use 110% of the archive size for an archive. Reconcile this estimate with the actual selected entries' uncompressed sizes after archive inspection. If an input size is unknown, use a bounded reservation and check capacity before expanding it.
+- Protect sufficient HDD capacity for the single extraction slot before starting extraction. Use the actual selected entry sizes and any additional bounded working overhead. Account for the still-present archive on the main filesystem separately. Avoid allocating the same HDD capacity to new jobs when it is committed to already downloaded archives.
+- Reserve actual additional HDD bytes required for extraction or a direct-video copy before proceeding. Moving completed extracted files from `/media/downloads` to the library on the same filesystem requires no second file-sized reservation. Skipped items should avoid extraction when possible. Account for the existing file as occupied HDD storage until an explicitly authorized replacement is successfully published.
+- Prioritize eligible extraction and import work to stop concurrent downloads monopolizing the main disk. Release unused active reservations upon cancellation, completion, or an input-wait state, and re-acquire capacity before continuing. Retained failed downloads, pending archives and pending review files remain counted as actual occupied storage.
+- If a reservation cannot be granted, set the job to `waiting_for_space`, release its execution slot, and periodically reconsider it as other jobs finish, staging data is discarded, or disk space is freed. Display which filesystem is insufficient, the required and available capacity, and the blocking step. The scheduler must allow other eligible jobs to run while a storage-blocked job waits.
+- Check free space and enforce actual byte limits as data is written, including unexpected archive expansion and concurrent disk usage from Jellyfin. Handle `ENOSPC` as a recoverable storage failure. Incomplete transfers that must be stopped will restart from the beginning when retried.
+
+Imported videos occupy library storage until the user removes them. Completing another job can release main-disk staging while increasing media HDD usage. If capacity remains insufficient, the dashboard must explain which filesystem is blocked, display retained temporary data by job, and allow administrators to discard failed or cancelled jobs' staging data. Waiting jobs become eligible again when sufficient space is available, including when the user manually removes finished shows from Jellyfin or the filesystem. Preserve existing library media unless an administrator explicitly confirms a particular replacement.
+
+When restarting the application, reconstruct scheduling state from persisted job states and actual staging files before accepting new write-heavy work. A lost in-memory reservation must not allow the same storage capacity to be allocated twice.
 
 ### Persistence model
 
@@ -292,21 +425,21 @@ The initial SQLite schema should represent the following concepts. Final table a
 
 | Record | Information |
 | --- | --- |
-| Job | Source link or normalized source identifier, creator's stable Jellyfin user ID, state, current step, stage progress, downloaded and total bytes, retry count, downloaded filename and size, timestamps, staging reference, and diagnostic message. |
-| Media item | Job reference, original video name, archive entry reference when applicable, parsed metadata, selected metadata and provider IDs, optional manual edits, destination path, import state, and error or skip reason. |
+| Job | Source link or normalized source identifier, submitter's stable Jellyfin user ID, state, current step, stage progress, downloaded and total bytes, retry count, downloaded filename and size, timestamps, staging reference, storage requirements and wait reason, and diagnostic message. |
+| Media item | Job reference, original video name, archive entry reference when applicable, parsed metadata, selected metadata and provider IDs, optional manual edits, destination path, import state, replacement or skip decision when relevant, and error or skip reason. |
 | Confirmed match | Normalized search identity or alias, media type, optional year, provider IDs, and selected canonical title. |
 | Session | Server-side session data needed to authorize the current Jellyfin administrator. |
 
-Use the authenticated Jellyfin user ID to associate each job with the account that submitted it. Job ownership persists across browser sessions and application restarts. The worker and its queue are shared across accounts, so a busy worker can be indicated even when the current account has no active download. Use migrations and short database transactions. Write progress at a reasonable interval and persist important stage transitions. Avoid holding a transaction open during network requests or long file operations.
+Use the authenticated Jellyfin user ID to attribute each job to its submitter across browser sessions and application restarts. All authorized administrators have access to the shared queue, history, and job controls, regardless of submitter. Use migrations and short database transactions. Write progress at a reasonable interval and persist important stage transitions. Avoid holding a transaction open during network requests or long file operations.
 
 ### Recovery and cancellation
 
 - Persist job state independently of the browser session.
-- Resume or requeue interrupted work when the service restarts, using completed staged artifacts where valid.
+- Requeue interrupted work when the service restarts, using completed staged artifacts where valid. An incomplete network transfer restarts from the beginning when retried, while completed downloads remain available for processing.
 - Coordinate database state with file publication so a restart between moving a video and saving its outcome can be reconciled safely. Record publication intent and identify the expected file before attempting the final move.
 - Recheck file existence and staged artifacts on retries. Successfully imported items should not be downloaded or imported a second time unnecessarily.
 - Cancel active work cooperatively and terminate the extraction subprocess when required. Reconcile any previous successful item imports and present their actual outcomes.
-- Clean up completed jobs' temporary files and job-owned artefacts. Retain recoverable data for pending or failed items until the user retries, skips, or discards it.
+- Clean up completed jobs' temporary files and job-owned artifacts. Keep recoverable data for pending and failed jobs until an administrator explicitly discards them, retries the job, or resolves its remaining items. Reuse valid completed artifacts on retry. Show the storage occupied by retained data. Discarding job staging must preserve already imported library files.
 - Distinguish duplicate active links and existing media conflicts from unexpected failures.
 
 ## 7. Web interface
@@ -318,21 +451,22 @@ Build a responsive server-rendered interface that works well on desktop and phon
 - Jellyfin username and password sign-in.
 - Clear feedback for incorrect credentials or an account lacking administrator permissions.
 - Logout from the Downfin session.
-- Jellyfin Quick Connect is a candidate additional login method if enabled on the server.
 
 ### Download management dashboard
 
-This is the main signed-in application view. It lists the jobs belonging to the current Jellyfin account, with an at-a-glance overview of ongoing work and controls to manage individual downloads. The view and its progress requests are scoped to that account on the server.
+This is the main signed-in application view. Every Jellyfin administrator can see and manage the entire instance's queue and history. Show the submitting administrator where useful to distinguish requests made by different people.
 
 - Form for submitting one or several 1fichier links.
 - Active jobs showing the source filename or identified media title, current processing stage, elapsed time, progress bar, downloaded and total size, transfer speed, and estimated time remaining when enough information is available.
-- Queued jobs with their queue position or an indication that the shared worker is busy.
-- Jobs awaiting a password or manual review, with the action needed to continue clearly visible.
+- Queued jobs with their queue position or an indication of which concurrency limit is in use, including download slots and the single extraction slot.
+- Jobs awaiting a password, manual review, or disk space, with the action or capacity needed to continue clearly visible.
 - A summary of the number of items found, identified, imported, or awaiting review for jobs containing multiple videos.
 - Links to job details and manual review, plus retry and cancel controls where applicable.
-- Access to completed, failed, and cancelled jobs through the account's history.
+- Separate storage indicators for the main download filesystem and media HDD, showing total capacity, current free space, minimum reserve, active reservations, and currently usable space. Show temporary downloads on the main filesystem and retained extraction outputs on the HDD.
+- Per-job staged data size, including failed and cancelled jobs, with controls to discard retained temporary data explicitly.
+- Access to completed, failed, and cancelled jobs through the shared history.
 
-Refresh active job status and progress automatically without a full page reload. Opening another browser tab, signing out, or returning to the management view later must preserve visibility into the account's ongoing work. A separate cross-account administrator view is an open design decision if management of other administrators' jobs becomes necessary.
+Refresh active job status, available storage, and progress automatically without a full page reload. Opening another browser tab, signing out, or returning to the management view later must preserve visibility into the instance's ongoing work.
 
 ### Job details and review
 
@@ -344,7 +478,7 @@ Refresh active job status and progress automatically without a full page reload.
 
 ### History
 
-- Completed, failed, cancelled, and partially successful jobs for the signed-in account.
+- Completed, failed, cancelled, and partially successful jobs across all administrators, with submitter information where useful.
 - Imported media and destination paths.
 - Retrying or discarding retained staged work where appropriate.
 
@@ -355,11 +489,12 @@ Start with periodic HTMX polling because precise real-time progress is unnecessa
 | Stage | Example |
 | --- | --- |
 | Downloading | 65% · 2.6 / 4 GB · 12 MB/s · approximately 2 minutes remaining |
+| Waiting for space | Download needs 18 GB on main storage · 12 GB currently available for new work |
 | Inspecting | 12 videos found |
 | Identifying | 8 / 12 videos identified |
 | Extracting | 5 / 12 videos extracted, or an indeterminate indicator |
 | Importing | 10 / 12 videos imported |
-| Waiting | Action required: archive password or media identification |
+| Waiting for input | Archive password, media identification, or duplicate decision required |
 | Completed | 12 videos imported |
 
 If a total is unknown, show bytes transferred, elapsed time, or an indeterminate progress indicator. Display the stage accurately instead of fabricating percentages. Job progress continues independently of client connections.
@@ -370,13 +505,13 @@ If a total is unknown, show bytes transferred, elapsed time, or an indeterminate
 
 Use the existing Jellyfin account and authorization model. Submit sign-in credentials to the configured Jellyfin server with `POST /Users/AuthenticateByName`. The authentication response supplies an access token and user data. Require `User.Policy.IsAdministrator` to be true and the account to be enabled before creating a Downfin session.
 
-Keep the Jellyfin access token server-side and issue a Downfin session cookie. Verify administrator authorization on protected routes and periodically revalidate the account with Jellyfin, including before privileged actions when required. Invalidate the local session on logout or when Jellyfin reports the token or user is invalid. All state-changing routes require authenticated administrator access and CSRF protection. Check the owning Jellyfin user ID for account-scoped job listings, individual job details, progress requests, and management actions.
+Keep the Jellyfin access token server-side and issue a Downfin session cookie. Verify administrator authorization on protected routes and periodically revalidate the account with Jellyfin, including before privileged actions when required. Invalidate the local session on logout or when Jellyfin reports the token or user is invalid. All state-changing routes require authenticated administrator access and CSRF protection. The login is the access control boundary for the instance, and any authorized administrator can view and act on any job. Record which administrator submits jobs and confirms replacements for attribution.
 
 The Jellyfin API key used for background metadata requests and notifications is separate from individual administrator login tokens. This allows queued imports to continue after the originating user logs out. Never persist Jellyfin passwords and never expose either service API key to the browser. Apply login attempt throttling and avoid reporting credential or token contents in diagnostics.
 
-Jellyfin and Downfin can communicate over HTTP using the private Docker network, for example `http://jellyfin:8096`. Downfin supports the intended local-network and VPN deployment. For browser access, HTTPS or an encrypted VPN is preferable because plain HTTP does not encrypt credentials or session cookies on the network. HTTPS termination can be provided externally when configured. Use appropriate cookie security settings for the actual deployment.
+Downfin communicates with Jellyfin at the base URL supplied by the administrator through `JELLYFIN_API_BASE_URL`, matching Upfin's configuration approach. Downfin supports the intended local-network and VPN access. For browser access, HTTPS or an encrypted VPN is preferable because plain HTTP does not encrypt credentials or session cookies on the network. HTTPS termination can be provided externally when configured. Use appropriate cookie security settings for the actual deployment.
 
-References: [Jellyfin authentication controller](https://github.com/jellyfin/jellyfin/blob/master/Jellyfin.Api/Controllers/UserController.cs), [authentication result](https://typescript-sdk.jellyfin.org/interfaces/generated-client.AuthenticationResult.html), [user policy](https://typescript-sdk.jellyfin.org/interfaces/generated-client.UserPolicy.html), [Jellyfin Quick Connect](https://jellyfin.org/docs/general/server/quick-connect/), [Docker Compose networking](https://docs.docker.com/compose/how-tos/networking/).
+References: [Jellyfin authentication controller](https://github.com/jellyfin/jellyfin/blob/master/Jellyfin.Api/Controllers/UserController.cs), [authentication result](https://typescript-sdk.jellyfin.org/interfaces/generated-client.AuthenticationResult.html), [user policy](https://typescript-sdk.jellyfin.org/interfaces/generated-client.UserPolicy.html).
 
 ### Downloads, archives, and filesystem safety
 
@@ -391,37 +526,46 @@ Reference for network input handling: [OWASP SSRF prevention](https://cheatsheet
 
 ## 9. Configuration and deployment
 
-Downfin should be distributed as an ARM64-compatible Docker image. Place it on a Docker network shared with the existing Jellyfin container, and give both containers access to the same underlying media files. Downfin needs write access to its library and staging directories and Jellyfin needs access to its library files. Align container user and group permissions with the existing media storage.
+Downfin should be distributed as an ARM64-compatible Docker image with its own Compose file, independent of the existing Jellyfin Compose deployment. Jellyfin's supplied configuration publishes host TCP port `8096`, uses the `jellyfin/jellyfin` image, and bind mounts `/mnt/media` at `/media` under UID/GID `1000:1000`.
+
+Follow Upfin's deployment approach with a required `JELLYFIN_API_BASE_URL` environment variable containing the address of the Jellyfin API. Keep the two Compose deployments independent and use normal Docker networking by default. The URL can refer to any administrator-configured address reachable from the Downfin container. For the existing Raspberry Pi setup, examples include the host's LAN IP and published Jellyfin port, or `http://host.docker.internal:8096` with a Linux Compose `extra_hosts` mapping of `host.docker.internal:host-gateway`. This retains separate container network namespaces. [Docker Compose networking](https://docs.docker.com/compose/how-tos/networking/#custom-dns-with-extra_hosts)
+
+Bind mount the `/mnt/media` HDD storage at `/media` in Downfin. Provide separate persistent state and download staging directories backed by the main system filesystem. Use UID/GID `1000:1000` as the deployment default aligned with the supplied Jellyfin configuration, and verify that the directories are writable by that account. The exact Jellyfin release and storage filesystem boundaries should be confirmed during deployment testing.
 
 The proposed default container filesystem layout keeps application data and media in dedicated directories.
 
 ```text
 /data/                         Persistent SQLite database and application state
+/staging/                      Original downloads and partial transfers on the main filesystem
+/media/downloads/              Archive extraction staging and scratch files on the media HDD
 /media/movies/                 Movie library
 /media/series/                 Series library
-/media/downloads/              Private temporary downloads and extraction staging
 ```
 
-The staging directory must be outside Jellyfin's indexed movie and series roots. Ideally staging and library directories share one filesystem to avoid copying large files unnecessarily. Verify this against the real host volume layout during deployment.
+Bind mount a configurable host directory on the faster main filesystem at `/staging` (for example `./staging:/staging` if the Compose project resides on that filesystem). Place all remote downloads and partial transfers in this location. Use `/media/downloads` (host path `/mnt/media/downloads`) for job-owned archive extraction directories and archive-tool scratch files. The extraction directory must be outside Jellyfin's indexed movie and series roots, so partial content is invisible to the library. Using separate source and output volumes distributes storage requirements and keeps downloading independent of HDD write throughput. Once extraction succeeds, move validated files to their library directories on the same HDD. Verify the actual filesystem boundaries during deployment and preserve the 10 GB main-filesystem free-space floor even when other processes share the disk with Downfin.
 
 The following configuration variables are proposed. Their final naming will be determined during implementation.
 
 | Setting | Example or purpose |
 | --- | --- |
-| `JELLYFIN_BASE_URL` | `http://jellyfin:8096` |
+| `JELLYFIN_API_BASE_URL` | Required Jellyfin API base URL, for example `http://host.docker.internal:8096` with a host-gateway mapping. |
 | `JELLYFIN_API_KEY` | Server-side Jellyfin service credential. |
 | `FICHIER_API_KEY` | Required 1fichier premium API key, shared across all users of the instance. |
 | `MOVIES_DIR` | `/media/movies` |
 | `SERIES_DIR` | `/media/series` |
-| `DOWNLOADS_DIR` | `/media/downloads` |
+| `DOWNLOADS_DIR` | `/staging`, backed by the main filesystem. |
+| `EXTRACTION_DIR` | `/media/downloads`, backed by the media HDD. |
 | `DATA_DIR` | `/data` |
 | `LISTEN_ADDRESS` | Container HTTP bind address. |
 | `METADATA_LANGUAGE` | `en` |
-| `MAX_ACTIVE_JOBS` | `1`, initially. |
+| `MAX_CONCURRENT_DOWNLOADS` | Proposed initial default `3`, configurable. Archive extraction always has a single slot. |
+| `MAIN_MIN_FREE_SPACE_BYTES` | Main-filesystem minimum free-space reserve of at least 10 GB. |
+| `MEDIA_MIN_FREE_SPACE_BYTES` | Configurable media HDD minimum reserve, previously proposed at 20 GB. |
+| `ARCHIVE_EXPANSION_MARGIN_PERCENT` | Proposed initial estimate of 10% above archive size for expected extracted output before the actual entry sizes are available. |
 
 Allow appropriate settings for retry limits, available-disk-space reserve, extraction limits, and timeouts. Store real credentials in deployment secrets or a protected environment configuration excluded from version control. Provide an example configuration containing placeholders, and document initial setup, Docker networking, volume mounts, and permissions.
 
-Publish the web port only as appropriate for the user's LAN and VPN setup. The project requires no public Internet exposure or additional database service. Outbound Internet connectivity is required for 1fichier downloads and Jellyfin's remote metadata providers.
+Publish the web service on a suitable host address and port for the user's LAN and VPN setup and restrict access accordingly. The project requires no public Internet exposure or additional database service. Outbound Internet connectivity is required for 1fichier downloads and Jellyfin's remote metadata providers. Configure Docker log rotation and monitor application-state storage separately from the media drive to preserve main filesystem space.
 
 ## 10. Verification strategy
 
@@ -430,11 +574,13 @@ Use small generated fixtures and mocked HTTP responses for repeatable automated 
 - Common and ambiguous filenames, including the user's example, release years, and episode numbering.
 - Canonical naming and sanitization, path containment, and provider-ID matching.
 - ZIP, RAR, and 7z inspection and extraction, including password-required, incorrect password, nested paths, corrupt archives, and unsafe entries.
-- HTTP download streaming, interrupted transfers, resume validation, token refresh, rate limits, and clean error handling.
-- Jellyfin administrator authentication and rejection of ordinary users, expired sessions, unauthorized state changes, and requests targeting another account's jobs through account-scoped routes.
-- Multiple videos in one job, partial import success, manual metadata edits, and password and review states that release the worker.
-- Existing media conflicts, disk exhaustion, interrupted publication, and recovery without overwriting existing files.
-- Account-scoped download dashboard and browser progress display, manual review, and operation after the browser is closed.
+- HTTP download streaming, interrupted transfers and retries from the beginning, token refresh, rate limits, password-protected source link errors, and clean error handling.
+- Jellyfin administrator authentication, rejection of ordinary users and expired sessions, CSRF protection, and successful shared job management by different administrators.
+- Multiple concurrent downloads, exclusive archive extraction, multiple episodes in one archive, partial import success, and password and review states that release execution slots.
+- Separate main-disk and media-HDD reservations with concurrent writers, enforcement of the 10 GB main-disk free-space floor, waiting jobs that automatically become eligible when storage is released, insufficient permanent library capacity, retained failed downloads, and recovery across a restart.
+- Extraction directly from main-disk archives to HDD staging, same-filesystem publication without redundant copies, independent cross-filesystem imports of direct videos, and correct cleanup of completed archives.
+- Duplicate media skip and confirmed replacement, interrupted publication, disk exhaustion, and preservation of existing media if a replacement fails.
+- Shared download and storage dashboard, browser progress display, manual review, and operation after the browser is closed.
 
 Validate the complete path on the Raspberry Pi with small, authorized sample archives and direct video links when the necessary credentials and test files are available. Confirm that Jellyfin recognizes the final files, existing media is preserved, and restart recovery works. Record which integration tests have been performed in the progress section.
 
@@ -444,26 +590,27 @@ Work in dependency order, keeping this checklist current and recording significa
 
 ### Milestone 1 – Technical validation
 
-- [ ] Establish a representative filename corpus and evaluate `parse-torrent-title`, including the supplied example and difficult cases.
+- [ ] Evaluate `parse-torrent-title` against the user's supplied filename corpus and additional difficult cases.
 - [ ] Decide whether the Rust parser needs supplementary rules or a different parser based on that evaluation.
 - [ ] Verify 7-Zip inspection, extraction, and password handling for ZIP, RAR, and 7z using small test archives.
-- [ ] Verify 1fichier premium file details, download authorization, and resumable transfer behavior.
+- [ ] Verify 1fichier premium file details, download authorization, download size accuracy, and provider error handling.
 - [ ] Verify the installed Jellyfin version's remote search, local lookup, administrator login, episode lookup, and library notification behavior.
 
 ### Milestone 2 – Application foundation
 
 - [ ] Create the Rust application, Axum server, Askama templates, configuration, and logging.
+- [ ] Apply the specified Cargo profiles and lints and review the security of the selected dependencies.
 - [ ] Add SQLite migrations and persistent job, item, match, and session records.
 - [ ] Implement Jellyfin administrator authentication, authorization, and session lifecycle.
-- [ ] Implement the background worker and durable job queue.
+- [ ] Implement the background scheduler, durable job queue, concurrent download slots, and single extraction slot.
 
 ### Milestone 3 – Downloads and archive handling
 
 - [ ] Implement 1fichier URL validation, premium API integration, and streaming downloads.
-- [ ] Add progress, retry, and supported transfer resume behavior.
-- [ ] Implement video detection, archive inspection, and safe selective extraction.
-- [ ] Implement archive password requests and resumable processing after user input.
-- [ ] Add staging and disk-space management.
+- [ ] Add progress and bounded retry behavior that restarts incomplete transfers safely.
+- [ ] Implement video detection, archive inspection, and safe selective extraction from main-disk archives to media-HDD staging.
+- [ ] Implement archive password requests and continue processing completed archives after user input.
+- [ ] Add separate coordinated storage reservations, the mandatory 10 GB main-disk free-space floor, waiting-for-space scheduling, staged storage accounting, and cleanup.
 
 ### Milestone 4 – Media identification and import
 
@@ -471,18 +618,18 @@ Work in dependency order, keeping this checklist current and recording significa
 - [ ] Implement Jellyfin remote and existing-library searches.
 - [ ] Apply conservative matching, provider ID tracking, and remembered decisions.
 - [ ] Implement manual search, metadata editing, and destination previews.
-- [ ] Implement library paths, safe file publication, conflict handling, notifications, and cleanup.
+- [ ] Implement library paths, safe file publication, explicit skip or replacement on conflicts, notifications, and cleanup.
 
 ### Milestone 5 – Web interface and reliability
 
-- [ ] Build login, the account-scoped download management dashboard, job details, automatically updating progress, and history.
+- [ ] Build standard Jellyfin administrator login, shared download management and storage dashboard, job details, automatically updating progress, and history.
 - [ ] Expose archive password, identification review, and conflict resolution actions.
-- [ ] Add cancellation, retry, partial success display, and restart recovery.
+- [ ] Add cancellation, retry, explicit staging discard, storage-waiting status, partial success display, and restart recovery.
 - [ ] Verify representative workflows and relevant failure scenarios.
 
 ### Milestone 6 – Packaging and deployment
 
-- [ ] Create the Docker image, Compose example, and configuration documentation.
+- [ ] Create the Docker image, separate Compose example with configurable Jellyfin API base URL, and configuration documentation.
 - [ ] Build and verify the image for ARM64.
 - [ ] Test the complete import workflow against Jellyfin and confirm filesystem permissions on the Raspberry Pi.
 - [ ] Record known limitations and outstanding work.
@@ -493,15 +640,12 @@ These details can be finalized as their relevant implementation milestone begins
 
 | Topic | Current direction |
 | --- | --- |
-| Filename parser | Prefer the Rust candidate. Validate accuracy before choosing supplemental rules or GuessIt. |
+| Filename parser | Prefer the Rust candidate. Validate accuracy against the twelve supplied filenames before choosing supplemental rules or GuessIt. |
 | Matching criteria | Conservative automatic import, with review for uncertainty. Establish precise rules from representative results. |
 | Archive passwords | 7-Zip extraction with an interactive job password prompt. Verify safe password submission and supported encryption modes. |
-| Unusual TV numbering | Review uncertain files. Define support for multi-episode and absolute-number filenames based on the actual media collection. |
-| Host paths, user/group, and network | User's existing Docker setup determines the final host volume mounts and network name. |
-| Quick Connect | Candidate convenience feature, depending on the installed Jellyfin version and configuration. |
-| Duplicate media | Never overwrite automatically. An explicit replacement or multi-version workflow can be decided later. |
-| Cross-account job management | Each signed-in account sees its own jobs. Decide whether an additional administrator-wide management view is needed. |
-| Retention and resource limits | Select sensible operational defaults after observing storage capacity and representative archive sizes. |
+| Storage and throughput defaults | Proposed three simultaneous main-disk downloads, exclusive archive extraction to `/media/downloads` on the HDD, at least 10 GB free on the main filesystem, a proposed 20 GB media HDD reserve, and an initial 10% archive expansion estimate. Tune using actual free capacity, network throughput, and media volume behavior. |
+| Environment verification | The supplied Jellyfin configuration uses `/mnt/media`, published port `8096`, and UID/GID `1000:1000`. Confirm the installed Jellyfin version, configured API base URL's reachability, filesystem type, live available space, and ARM64 environment during integration testing. |
+| Deployment bind address and port | Keep the Downfin host address and HTTP port configurable for LAN and VPN access. |
 
 ## 13. Progress and decisions log
 
@@ -512,3 +656,11 @@ These details can be finalized as their relevant implementation milestone begins
 | 2026-12-20 | Created this plan and agent guidance. Implementation has not started. No end-to-end integration has been verified against the user's Raspberry Pi, 1fichier account, or Jellyfin instance. |
 | 2026-12-20 | Specified a dedicated download management dashboard with automatically updated progress and account-scoped jobs and history, using a shared background queue. |
 | 2026-12-20 | Confirmed that the premium 1fichier API key is configured once per instance using the `FICHIER_API_KEY` environment variable and shared by all authenticated users. |
+| 2026-12-20 | Received twelve representative filenames, typical movie and season sizes, the 1 TB storage capacity, and the existing Jellyfin Compose configuration. Added the filenames to the parser corpus and selected a separate Downfin Compose deployment with host networking for Jellyfin's loopback address. |
+| 2026-12-20 | Revised the queue and interface to support concurrent downloads, exclusive archive extraction, storage reservations and automatic waiting for space, shared administrator-wide management, and visible retained failed downloads. Confirmed skip or explicit replace for duplicate media, standard username/password authentication, and restarting incomplete downloads on retry without pause/resume support. Removed the earlier per-account visibility, single-active-job, and Quick Connect proposals. |
+| 2026-12-20 | Replaced the host-networking requirement with a required configurable `JELLYFIN_API_BASE_URL` matching Upfin. Recorded the current free-space snapshots of 40 GB on the main filesystem and 126 GB on `/media`. Confirmed that staging and extraction use the media drive, that 1fichier exposes the downloadable object's byte size, and that capacity must be remeasured as the user manually frees media storage. |
+| 2026-12-20 | Changed all download and extraction staging to the faster main disk instead of the media HDD. Confirmed at least 10 GB must remain free on the main filesystem. Planned separate disk reservations, a proposed 10% margin above the archive size for the initial extracted-size estimate, and batched extraction and library publication to accommodate large season archives. |
+| 2026-12-20 | Revised the storage layout to keep original downloads and partial transfers on the faster main disk while extracting archive contents to `/media/downloads` on the HDD. The extracted videos can be moved directly into the media library without an additional copy. Retained the 10 GB main-filesystem reserve, separate per-filesystem reservations, one active extractor, and the proposed 10% archive expansion estimate. The main-disk batch-extraction workaround is no longer needed. |
+| 2026-12-20 | Established idiomatic and simple Rust as a coding requirement, recorded the exact Cargo build profiles and lint settings, and required reasoned lint exceptions and dependency security checks. |
+| 2026-12-20 | Clarified that lint exceptions require substantive, case-specific justification. Convenience or reduced implementation effort alone is insufficient. |
+| 2026-12-20 | Added development troubleshooting guidance requiring targeted, reversible investigation, preservation of the user's existing setup, and early communication and questions when difficult or risky setup failures require the user's help. |
