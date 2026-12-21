@@ -1,0 +1,12 @@
+**
+!Dockerfile
+!Cargo.toml
+!Cargo.lock
+!src
+!src/**
+!migrations
+!migrations/**
+!templates
+!templates/**
+!static
+!static/**

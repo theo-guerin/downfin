@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    {% include "head.html" %}
+    <title>Duplicate media · Downfin</title>
+</head>
+<body>
+    {% include "navbar.html" %}
+    <main class="container narrow">
+        <a class="back-link" href="/jobs/{{ job }}">← Job details</a>
+        <h1>Duplicate media</h1>
+        <p class="muted">There is already a matching video in your library. Choose how to proceed.</p>
+        <div class="panel stack">
+            <div>
+                <h3>Existing file</h3>
+                <p class="path">{{ existing }}</p>
+                <p class="muted small">{{ existing_size }}</p>
+            </div>
+            <div class="destination">
+                <h3>Incoming file</h3>
+                <p class="break">{{ filename }} · {{ incoming_size }}</p>
+                <p class="path">{{ destination }}</p>
+            </div>
+            <div class="form-footer">
+                <form method="post" action="/jobs/{{ job }}/items/{{ item }}/skip"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="button secondary" type="submit">Skip incoming</button></form>
+                <form method="post" action="/jobs/{{ job }}/items/{{ item }}/replace"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="conflict" value="{{ conflict }}"><button class="button danger" type="submit">Replace existing file</button></form>
+            </div>
+        </div>
+    </main>
+</body>
+</html>

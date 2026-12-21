@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    {% include "head.html" %}
+    <title>Sign in · Downfin</title>
+</head>
+<body class="login-layout">
+    <main class="login-card panel">
+        <a class="brand large" href="/">Downfin</a>
+        <h1>Sign in</h1>
+        <p class="muted">Use your Jellyfin administrator account.</p>
+        {% if let Some(message) = message %}
+        <p class="alert error" role="alert">{{ message }}</p>
+        {% endif %}
+        <form method="post" action="/login" class="stack">
+            <input type="hidden" name="csrf" value="{{ csrf }}">
+            <label>Username
+                <input name="username" value="{{ username }}" autocomplete="username" required autofocus maxlength="255">
+            </label>
+            <label>Password
+                <input name="password" type="password" autocomplete="current-password" maxlength="4096" required>
+            </label>
+            <button type="submit" class="button primary wide">Sign in</button>
+        </form>
+    </main>
+</body>
+</html>

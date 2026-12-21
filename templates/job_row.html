@@ -1,0 +1,29 @@
+<article class="panel job-row">
+    <div class="job-main">
+        <div class="job-title">
+            <a class="job-name" href="/jobs/{{ job.id }}">{{ job.name }}</a>
+            <span class="badge {{ job.badge }}">{{ job.status }}</span>
+        </div>
+        <div class="muted small job-facts">
+            <span>{{ job.submitter }}</span><span>{{ job.elapsed }}</span>
+            {% if job.items > 0 %}<span>{{ job.imported }}/{{ job.items }} imported</span>{% endif %}
+            {% if job.review > 0 %}<span>{{ job.review }} awaiting review</span>{% endif %}
+        </div>
+        {% if let Some(progress) = job.progress %}
+        <progress value="{{ progress.percentage }}" max="100" aria-label="Download progress"></progress>
+        <div class="progress-label"><span>{{ progress.percentage }}% · {{ progress.downloaded }} / {{ progress.total }}</span>{% if let Some(rate) = progress.rate %}<span>{{ rate }}{% if let Some(eta) = progress.eta %} · {{ eta }} left{% endif %}</span>{% endif %}</div>
+        {% endif %}
+        {% if let Some(detail) = job.detail %}<p class="job-detail">{{ detail }}</p>{% endif %}
+        <div class="muted small">Staging {{ job.staged_download }} main · {{ job.staged_media }} media</div>
+    </div>
+    <div class="job-actions">
+        {% if job.waiting_password() %}<a class="button secondary compact" href="/jobs/{{ job.id }}/password">Enter password</a>{% else %}<a class="button secondary compact" href="/jobs/{{ job.id }}">Details</a>{% endif %}
+        {% if job.cancellable() %}
+        <form method="post" action="/jobs/{{ job.id }}/cancel"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="button quiet compact" type="submit">Cancel</button></form>
+        {% endif %}
+        {% if job.cancelled %}<span class="muted small">Cancelling…</span>{% endif %}
+        {% if job.retryable() %}
+        <form method="post" action="/jobs/{{ job.id }}/retry"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="button quiet compact" type="submit">Retry</button></form>
+        {% endif %}
+    </div>
+</article>

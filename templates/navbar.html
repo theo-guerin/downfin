@@ -1,0 +1,16 @@
+<header class="site-header">
+    <div class="topbar">
+        <a class="brand" href="/">Downfin</a>
+        <nav aria-label="Main navigation">
+            <a href="/">Downloads</a>
+            <a href="/history">History</a>
+        </nav>
+        <div class="account">
+            <span class="account-name">{{ user }}</span>
+            <form method="post" action="/logout">
+                <input type="hidden" name="csrf" value="{{ csrf }}">
+                <button class="button secondary compact" type="submit">Sign out</button>
+            </form>
+        </div>
+    </div>
+</header>

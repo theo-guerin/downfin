@@ -17,6 +17,7 @@ use crate::media::video_extension;
 const MAX_LIST_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_DIAGNOSTIC_BYTES: u64 = 64 * 1024;
 const MAX_ENTRIES: usize = 10_000;
+pub(crate) const MAX_BATCH_NAMES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ArchiveFormat {
@@ -50,6 +51,7 @@ impl ArchiveFormat {
 pub struct ArchiveEntry {
     path: String,
     size: u64,
+    crc32: Option<u32>,
     encrypted: bool,
     directory: bool,
 }
@@ -61,6 +63,10 @@ impl ArchiveEntry {
 
     pub const fn size(&self) -> u64 {
         self.size
+    }
+
+    pub const fn crc32(&self) -> Option<u32> {
+        self.crc32
     }
 
     pub const fn encrypted(&self) -> bool {
@@ -139,12 +145,22 @@ pub enum ArchiveError {
 #[derive(Clone, Debug)]
 pub struct SevenZip {
     executable: PathBuf,
+    scratch: Option<PathBuf>,
 }
 
 impl SevenZip {
     pub fn new(executable: impl Into<PathBuf>) -> Self {
         Self {
             executable: executable.into(),
+            scratch: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_scratch(&self, path: PathBuf) -> Self {
+        Self {
+            executable: self.executable.clone(),
+            scratch: Some(path),
         }
     }
 
@@ -189,25 +205,61 @@ impl SevenZip {
         timeout: Duration,
         writer: &mut (impl AsyncWrite + Unpin),
     ) -> Result<(), ArchiveError> {
+        self.extract_entries(archive, &[entry], password, timeout, writer)
+            .await
+    }
+
+    /// Stream selected entries in archive order. A caller splitting the
+    /// concatenated stream must independently verify each entry's checksum.
+    pub async fn extract_entries(
+        &self,
+        archive: &Archive,
+        entries: &[&ArchiveEntry],
+        password: Option<&str>,
+        timeout: Duration,
+        writer: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<(), ArchiveError> {
         validate_password(password)?;
-        if entry.is_directory() || !archive.entries.contains(entry) {
+        if entries.is_empty()
+            || entries
+                .iter()
+                .any(|entry| entry.is_directory() || !archive.entries.contains(entry))
+        {
             return Err(ArchiveError::InvalidSelection);
         }
-        if entry.encrypted && password.is_none() {
+        let selection = entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<HashSet<_>>();
+        if selection.len() != entries.len()
+            || selection
+                .iter()
+                .map(|path| path.len().saturating_add(1))
+                .fold(0usize, usize::saturating_add)
+                > MAX_BATCH_NAMES
+        {
+            return Err(ArchiveError::InvalidSelection);
+        }
+        if entries.iter().any(|entry| entry.encrypted) && password.is_none() {
             return Err(ArchiveError::PasswordRequired);
         }
+        let size = entries.iter().try_fold(0u64, |total, entry| {
+            total
+                .checked_add(entry.size)
+                .ok_or(ArchiveError::InspectionLimit)
+        })?;
         // Literal selection after -- prevents archive entry names from becoming switches
         // or listfile paths. The extractor writes bytes to stdout, never archive-owned paths.
         let mut command = self.command("x", archive.format);
         command
             .args(["-so", "-bso0", "-bsp0", "-bse2", "--"])
             .arg(&archive.path)
-            .arg(&entry.path);
+            .args(entries.iter().map(|entry| &entry.path));
         let (mut child, stdin, stdout, stderr) = spawn(command)?;
         let ((), written, stderr, status) = tokio::time::timeout(timeout, async {
             tokio::try_join!(
                 send_password(stdin, password),
-                copy_bounded(stdout, writer, entry.size),
+                copy_bounded(stdout, writer, size),
                 read_limited(stderr, MAX_DIAGNOSTIC_BYTES),
                 async { Ok(child.wait().await?) },
             )
@@ -215,8 +267,8 @@ impl SevenZip {
         .await
         .map_err(|_| ArchiveError::TimedOut)??;
         check_exit(status, &[], &stderr, password)?;
-        if written != entry.size {
-            return Err(ArchiveError::SizeMismatch(entry.size));
+        if written != size {
+            return Err(ArchiveError::SizeMismatch(size));
         }
         writer.flush().await?;
         Ok(())
@@ -227,11 +279,19 @@ impl SevenZip {
         command
             .arg(operation)
             .args(["-bd", "-sccUTF-8", "-spd", "-ssc", format.switch()])
+            .env_clear()
+            .env(
+                "PATH",
+                std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into()),
+            )
             .env("LC_ALL", "C.UTF-8")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if let Some(scratch) = &self.scratch {
+            command.env("TMPDIR", scratch);
+        }
         command
     }
 }
@@ -423,6 +483,12 @@ fn parse_entry(block: &str) -> Result<ArchiveEntry, ArchiveError> {
         .get("Size")
         .and_then(|size| size.parse().ok())
         .ok_or(ArchiveError::InvalidListing)?;
+    let crc32 = fields
+        .get("CRC")
+        .filter(|value| !value.is_empty())
+        .map(|value| u32::from_str_radix(value, 16))
+        .transpose()
+        .map_err(|_| ArchiveError::InvalidListing)?;
     let attributes = fields
         .get("Attributes")
         .copied()
@@ -457,6 +523,7 @@ fn parse_entry(block: &str) -> Result<ArchiveEntry, ArchiveError> {
     Ok(ArchiveEntry {
         path: path.to_owned(),
         size,
+        crc32,
         encrypted,
         directory,
     })

@@ -1,0 +1,40 @@
+<div id="dashboard-live" hx-get="/live" hx-trigger="every 3s" hx-swap="outerHTML" class="live-region">
+    <section>
+        <div class="section-heading">
+            <h2>Storage</h2>
+            <span class="muted small">Updates automatically</span>
+        </div>
+        {% if let Some(error) = live.storage_error %}
+        <p class="alert warning">{{ error }}</p>
+        {% endif %}
+        <div class="disk-grid">
+        {% for disk in live.storage %}
+            <article class="panel disk-card">
+                <h3>{{ disk.label }}</h3>
+                <div class="disk-capacity"><strong>{{ disk.free }}</strong><span> free of {{ disk.total }}</span></div>
+                <progress value="{{ disk.used_percent }}" max="100" aria-label="Used storage"></progress>
+                <dl class="storage-facts">
+                    <div><dt>Minimum free</dt><dd>{{ disk.floor }}</dd></div>
+                    <div><dt>Reserved</dt><dd>{{ disk.reserved }}</dd></div>
+                    <div><dt>Usable</dt><dd>{{ disk.usable }}</dd></div>
+                </dl>
+            </article>
+        {% endfor %}
+        </div>
+    </section>
+    <section>
+        <div class="section-heading">
+            <h2>Queue <span class="count">{{ live.jobs.len() }}</span></h2>
+            <div class="slot-status"><span>Downloads <strong>{{ live.downloading }}/{{ live.download_limit }}</strong></span><span>Extraction <strong>{{ live.extracting }}/1</strong></span></div>
+        </div>
+        {% if live.jobs.is_empty() %}
+        <div class="panel empty"><h3>No active jobs</h3><p>Add a link above to start an import.</p><a href="/history">View import history</a></div>
+        {% else %}
+        <div class="job-list">
+            {% for job in live.jobs %}
+            {% include "job_row.html" %}
+            {% endfor %}
+        </div>
+        {% endif %}
+    </section>
+</div>

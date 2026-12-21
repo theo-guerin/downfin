@@ -11,9 +11,19 @@ pub struct MockServer {
 
 impl MockServer {
     pub async fn start(router: Router) -> Result<Self, Box<dyn Error>> {
-        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        Self::start_on_port(router, 0).await
+    }
+
+    pub async fn start_on_port(router: Router, port: u16) -> Result<Self, Box<dyn Error>> {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
         let url = Url::parse(&format!("http://{}/", listener.local_addr()?))?;
-        let task = tokio::spawn(async move { axum::serve(listener, router).await });
+        let task = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+        });
         Ok(Self { url, task })
     }
 }

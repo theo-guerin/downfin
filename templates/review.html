@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    {% include "head.html" %}
+    <title>Identify media · Downfin</title>
+</head>
+<body>
+    {% include "navbar.html" %}
+    <main class="container">
+        <a class="back-link" href="/jobs/{{ job }}">← Job details</a>
+        <div class="page-heading"><div class="heading-copy"><h1>Identify media</h1><p class="break muted">{{ filename }}</p></div><span class="badge warning">Needs review</span></div>
+        {% if let Some(detail) = detail %}<p class="alert warning">{{ detail }}</p>{% endif %}
+        <p class="muted small">Filename hints · {{ parsed }}</p>
+        <div class="review-grid">
+            <section>
+                <div class="section-heading"><h2>Search Jellyfin</h2></div>
+                <form method="post" action="/jobs/{{ job }}/items/{{ item }}/search" class="panel stack">
+                    <input type="hidden" name="csrf" value="{{ csrf }}">
+                    <label>Media type<select name="kind"><option value="movie"{% if edit.kind == "movie" %} selected{% endif %}>Movie</option><option value="episode"{% if edit.kind == "episode" %} selected{% endif %}>Series episode</option></select></label>
+                    <div class="field-grid"><label>Title<input name="title" value="{{ edit.title }}" required></label><label>Year (optional)<input name="year" type="number" min="1" max="9999" value="{{ edit.year }}"></label></div>
+                    <button class="button secondary" type="submit">Search</button>
+                </form>
+                <h3 class="subheading">Suggested matches</h3>
+                {% if candidates.is_empty() %}<p class="muted small">No suggestions. Try another search or enter the metadata.</p>{% endif %}
+                <div class="candidate-list">
+                {% for candidate in candidates %}
+                    <article class="panel candidate">
+                        {% if let Some(image) = candidate.image_url %}<img src="{{ image }}" alt="" loading="lazy" referrerpolicy="no-referrer">{% endif %}
+                        <div>
+                            <h3>{{ candidate.title }}{% if let Some(year) = candidate.year %} ({{ year }}){% endif %}</h3>
+                            {% if candidate.library_id.is_some() %}<span class="badge success">In library</span>{% endif %}
+                            {% if let Some(overview) = candidate.overview %}<p class="muted small">{{ overview }}</p>{% endif %}
+                            <a class="button secondary compact" href="/jobs/{{ job }}/items/{{ item }}?candidate={{ loop.index0 }}">Select</a>
+                        </div>
+                    </article>
+                {% endfor %}
+                </div>
+            </section>
+            <section>
+                <div class="section-heading"><h2>Media details</h2></div>
+                <form method="post" action="/jobs/{{ job }}/items/{{ item }}/confirm" class="panel stack">
+                    <input type="hidden" name="csrf" value="{{ csrf }}">
+                    <input type="hidden" name="candidate" value="{{ edit.candidate }}">
+                    <label>Media type<select name="kind"><option value="movie"{% if edit.kind == "movie" %} selected{% endif %}>Movie</option><option value="episode"{% if edit.kind == "episode" %} selected{% endif %}>Series episode</option></select></label>
+                    <label>Title<input name="title" value="{{ edit.title }}" required maxlength="500"></label>
+                    <label>Release year<input type="number" name="year" min="1" max="9999" required value="{{ edit.year }}"></label>
+                    <div class="field-grid equal">
+                        <label>Season (episodes)<input name="season" type="number" min="0" max="99" value="{{ edit.season }}"></label>
+                        <label>Episode<input name="episode" type="number" min="1" max="999" value="{{ edit.episode }}"></label>
+                    </div>
+                    <label>Episode title (optional)<input name="episode_title" value="{{ edit.episode_title }}"></label>
+                    <label>Custom filename (optional)<input name="filename" value="{{ edit.filename }}"><span class="muted small">The original video extension is preserved.</span></label>
+                    {% if let Some(path) = preview %}
+                    <div class="destination"><span class="muted small">Destination preview</span><p class="path">{{ path }}</p></div>
+                    {% endif %}
+                    <div class="form-footer"><button type="submit" formaction="/jobs/{{ job }}/items/{{ item }}/preview" class="button secondary">Preview</button><button type="submit" class="button primary">Confirm import</button></div>
+                </form>
+                <form class="skip-form" method="post" action="/jobs/{{ job }}/items/{{ item }}/skip"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit" class="button quiet">Skip this file</button></form>
+            </section>
+        </div>
+    </main>
+</body>
+</html>

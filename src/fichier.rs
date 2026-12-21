@@ -1,4 +1,4 @@
-use std::{fmt, io, net::IpAddr, str::FromStr, time::Duration};
+use std::{fmt, io, net::IpAddr, str::FromStr, sync::Arc, time::Duration};
 
 use reqwest::{
     Client, Response, StatusCode,
@@ -9,7 +9,11 @@ use reqwest::{
 use serde::Deserialize;
 use serde_json::json;
 use thiserror::Error;
-use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::{
+    io::{AsyncWrite, AsyncWriteExt},
+    sync::Mutex,
+    time::Instant,
+};
 use url::Url;
 
 use crate::http::{self, HttpError};
@@ -131,12 +135,31 @@ pub enum FichierError {
     Http(#[from] HttpError),
 }
 
+impl FichierError {
+    pub const fn transient(&self) -> bool {
+        match self {
+            Self::RateLimited
+            | Self::Temporary(_)
+            | Self::SizeMismatch { .. }
+            | Self::Http(HttpError::Timeout | HttpError::Connect | HttpError::Transport) => true,
+            Self::DownloadStatus(status) => {
+                matches!(status.as_u16(), 401 | 403 | 404 | 410 | 429 | 500..=599)
+            }
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FichierClient {
     api: Client,
     downloads: Client,
     base_url: Url,
     authorization: HeaderValue,
+    next_request: Arc<Mutex<Instant>>,
+    pacing: Duration,
+    #[cfg(test)]
+    local_mock: bool,
 }
 
 impl FichierClient {
@@ -176,7 +199,24 @@ impl FichierClient {
             downloads,
             base_url,
             authorization,
+            next_request: Arc::new(Mutex::new(Instant::now())),
+            pacing: Duration::from_secs(1),
+            #[cfg(test)]
+            local_mock: false,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local_mock(base_url: Url) -> Result<Self, FichierError> {
+        let http = http::client_builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .map_err(HttpError::from)?;
+        let downloads = http::client_builder().build().map_err(HttpError::from)?;
+        let mut client = Self::with_clients("fake-premium-key", base_url, http, downloads)?;
+        client.local_mock = true;
+        client.pacing = Duration::ZERO;
+        Ok(client)
     }
 
     pub async fn file_info(&self, link: &FileLink) -> Result<FileInfo, FichierError> {
@@ -212,7 +252,15 @@ impl FichierClient {
         if reply.status.as_deref() != Some("OK") {
             return Err(FichierError::InvalidToken);
         }
-        DownloadUrl::parse(reply.url.as_deref().ok_or(FichierError::InvalidToken)?)
+        let value = reply.url.as_deref().ok_or(FichierError::InvalidToken)?;
+        #[cfg(test)]
+        if self.local_mock {
+            let url = Url::parse(value).map_err(|_| FichierError::UnsafeDownloadUrl)?;
+            if url.origin() == self.base_url.origin() {
+                return Ok(DownloadUrl(url));
+            }
+        }
+        DownloadUrl::parse(value)
     }
 
     /// Downloads a single response, bounding the written bytes to the reserved file size.
@@ -238,6 +286,11 @@ impl FichierClient {
         endpoint: &str,
         body: &serde_json::Value,
     ) -> Result<ApiReply, FichierError> {
+        // All workers share the same premium key and its provider request limit.
+        let mut next = self.next_request.lock().await;
+        tokio::time::sleep_until(*next).await;
+        let now = Instant::now();
+        *next = now.checked_add(self.pacing).unwrap_or(now);
         let url = self
             .base_url
             .join(endpoint)
@@ -257,8 +310,15 @@ impl FichierClient {
                 .as_ref()
                 .is_ok_and(|reply| reply.status.as_deref().is_some_and(|status| status != "OK"))
         {
-            return Err(provider_error(status, reply.ok().as_ref()));
+            let error = provider_error(status, reply.ok().as_ref());
+            if matches!(error, FichierError::RateLimited) && !self.pacing.is_zero() {
+                let now = Instant::now();
+                *next = now.checked_add(Duration::from_secs(30)).unwrap_or(now);
+            }
+            drop(next);
+            return Err(error);
         }
+        drop(next);
         Ok(reply?)
     }
 }
@@ -512,12 +572,10 @@ mod tests {
             .redirect(download_redirect_policy())
             .timeout(Duration::from_secs(5))
             .build()?;
-        Ok(FichierClient::with_clients(
-            "fake-premium-key",
-            url.clone(),
-            http,
-            downloads,
-        )?)
+        let mut client =
+            FichierClient::with_clients("fake-premium-key", url.clone(), http, downloads)?;
+        client.pacing = Duration::ZERO;
+        Ok(client)
     }
 
     fn assert_api_auth(headers: &HeaderMap) {

@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    {% include "head.html" %}
+    <title>Downloads · Downfin</title>
+</head>
+<body>
+    {% include "navbar.html" %}
+    <main class="container">
+        <div class="page-heading">
+            <div><h1>Downloads</h1><p class="muted">Manage imports into your Jellyfin library.</p></div>
+        </div>
+        {% if submitted > 0 || duplicates > 0 %}
+        <p class="alert success" role="status">{{ submitted }} link{% if submitted != 1 %}s{% endif %} queued.{% if duplicates > 0 %} {{ duplicates }} already active.{% endif %}</p>
+        {% endif %}
+        <section class="panel submit-panel">
+            <h2>Add downloads</h2>
+            <form method="post" action="/jobs">
+                <input type="hidden" name="csrf" value="{{ csrf }}">
+                <label for="links" class="sr-only">1fichier links</label>
+                <textarea id="links" name="links" rows="3" placeholder="https://1fichier.com/?FILE_ID" required></textarea>
+                <div class="form-footer"><span class="muted small">Paste one or more 1fichier file links.</span><button class="button primary" type="submit">Add to queue</button></div>
+            </form>
+        </section>
+        {% include "dashboard_live.html" %}
+    </main>
+</body>
+</html>

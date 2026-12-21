@@ -308,3 +308,42 @@ async fn rejects_unsafe_and_corrupt_archives() -> Result<(), Box<dyn Error>> {
     ));
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires the official 7-Zip executable (7zz or SEVEN_ZIP)"]
+async fn solid_archive_batch_preserves_entry_order_and_checksums() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    fs::create_dir(dir.path().join("nested"))?;
+    fs::write(dir.path().join("z-last.mkv"), b"last video bytes")?;
+    fs::write(dir.path().join("nested/a-first.mkv"), b"first")?;
+    fs::write(dir.path().join("nested/notes.txt"), b"not selected")?;
+    let path = make_archive(
+        dir.path(),
+        "solid.7z",
+        &["-ms=on", "-pfixture-pass", "-mhe=on"],
+        &["z-last.mkv", "nested"],
+    )?;
+    let tool = SevenZip::new(executable());
+    let archive = tool.inspect(&path, Some(FIXTURE_PASSWORD)).await?;
+    assert!(archive.is_solid());
+    let entries = archive.videos().collect::<Vec<_>>();
+    assert_eq!(entries.len(), 2);
+    let mut expected = Vec::new();
+    let crc = crc::Crc::<u32>::new(&crc::CRC_32_ISO_HDLC);
+    for entry in &entries {
+        let content = fs::read(dir.path().join(entry.path()))?;
+        assert_eq!(entry.crc32(), Some(crc.checksum(&content)));
+        expected.extend(content);
+    }
+    let mut output = Vec::new();
+    tool.extract_entries(
+        &archive,
+        &entries,
+        Some(FIXTURE_PASSWORD),
+        TIMEOUT,
+        &mut output,
+    )
+    .await?;
+    assert_eq!(output, expected);
+    Ok(())
+}

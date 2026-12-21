@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    {% include "head.html" %}
+    <title>History · Downfin</title>
+</head>
+<body>
+    {% include "navbar.html" %}
+    <main class="container">
+        <div class="page-heading"><div><h1>History</h1><p class="muted">Past imports and retained downloads.</p></div></div>
+        {% if jobs.is_empty() %}
+        <div class="panel empty"><h3>No jobs on this page</h3><p>Completed, failed and cancelled jobs appear here.</p></div>
+        {% else %}
+        <div class="job-list">{% for job in jobs %}{% include "job_row.html" %}{% endfor %}</div>
+        {% endif %}
+        <div class="pagination">
+            {% if let Some(previous) = previous %}<a class="button secondary" href="/history?page={{ previous }}">← Previous</a>{% endif %}
+            {% if let Some(next) = next %}<a class="button secondary" href="/history?page={{ next }}">Next →</a>{% endif %}
+        </div>
+    </main>
+</body>
+</html>

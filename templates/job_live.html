@@ -1,0 +1,58 @@
+<div id="job-live" {% if !live.job.terminal() %}hx-get="/jobs/{{ live.job.id }}/live" hx-trigger="every 3s" hx-swap="outerHTML"{% endif %}>
+    <div class="page-heading">
+        <div class="heading-copy"><h1>{{ live.job.name }}</h1><p class="muted">Submitted by {{ live.job.submitter }}</p></div>
+        <span class="badge {{ live.job.badge }}">{{ live.job.status }}</span>
+    </div>
+    <section class="panel job-summary">
+        <div class="summary-grid">
+            <div><span class="muted small">Current step</span><strong>{{ live.job.step }}</strong></div>
+            <div><span class="muted small">Elapsed</span><strong>{{ live.job.elapsed }}</strong></div>
+            <div><span class="muted small">Main-disk staging</span><strong>{{ live.job.staged_download }}</strong></div>
+            <div><span class="muted small">Media staging</span><strong>{{ live.job.staged_media }}</strong></div>
+        </div>
+        {% if let Some(progress) = live.job.progress %}
+        <progress value="{{ progress.percentage }}" max="100" aria-label="Download progress"></progress>
+        <div class="progress-label"><span>{{ progress.percentage }}% · {{ progress.downloaded }} / {{ progress.total }}</span>{% if let Some(rate) = progress.rate %}<span>{{ rate }}{% if let Some(eta) = progress.eta %} · {{ eta }} left{% endif %}</span>{% endif %}</div>
+        {% endif %}
+        {% if let Some(detail) = live.job.detail %}<p class="alert {{ live.job.badge }}">{{ detail }}</p>{% endif %}
+        <div class="form-footer">
+            <a class="source-link" href="{{ live.job.source_url }}" target="_blank" rel="noopener noreferrer">Source link ↗</a>
+            <div class="job-actions">
+                {% if live.job.waiting_password() %}<a href="/jobs/{{ live.job.id }}/password" class="button primary">Enter archive password</a>{% endif %}
+                {% if live.job.cancelled %}<span class="muted">Cancelling…</span>{% endif %}
+                {% if live.job.cancellable() %}
+                <form method="post" action="/jobs/{{ live.job.id }}/cancel"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit" class="button secondary">Cancel job</button></form>
+                {% endif %}
+                {% if live.job.retryable() %}
+                <form method="post" action="/jobs/{{ live.job.id }}/retry"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="button primary" type="submit">Retry job</button></form>
+                {% endif %}
+                {% if live.job.retryable() %}
+                <form method="post" action="/jobs/{{ live.job.id }}/discard"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="button danger" type="submit">Discard staging</button></form>
+                {% endif %}
+                {% if live.job.notify_pending %}
+                <form method="post" action="/jobs/{{ live.job.id }}/notify"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="button secondary" type="submit">Retry Jellyfin notification</button></form>
+                {% endif %}
+            </div>
+        </div>
+    </section>
+    <section class="items-section">
+        <div class="section-heading"><h2>Media items <span class="count">{{ live.job.items }}</span></h2><span class="muted small">{{ live.job.imported }} imported · {{ live.job.review }} need review · {{ live.job.skipped }} skipped</span></div>
+        {% if live.items.is_empty() %}
+        <div class="panel empty"><p>No videos have been identified yet.</p></div>
+        {% else %}
+        <div class="job-list">
+        {% for item in live.items %}
+            <article class="panel item-row">
+                <div class="job-main">
+                    <div class="job-title"><strong class="job-name">{{ item.filename }}</strong><span class="badge neutral">{{ item.status }}</span></div>
+                    {% if let Some(title) = item.title %}<p>{{ title }} · {{ item.size }}</p>{% else %}<p class="muted small">{{ item.size }}</p>{% endif %}
+                    {% if let Some(destination) = item.destination %}<p class="path">{{ destination }}</p>{% endif %}
+                    {% if let Some(detail) = item.detail %}<p class="muted small">{{ detail }}</p>{% endif %}
+                </div>
+                {% if item.review %}<a class="button secondary compact" href="/jobs/{{ live.job.id }}/items/{{ item.id }}">Review</a>{% endif %}
+            </article>
+        {% endfor %}
+        </div>
+        {% endif %}
+    </section>
+</div>
