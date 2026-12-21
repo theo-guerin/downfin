@@ -1,0 +1,62 @@
+[package]
+name = "downfin"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+parse-torrent-title = "2.0.15"
+regex = "1.13.2"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "query"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "time", "io-util", "process", "fs"] }
+url = "2.5.9"
+uuid = { version = "1.29.3", features = ["serde"] }
+
+[dev-dependencies]
+axum = "0.8.9"
+tempfile = "3"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.debug]
+inherits = "dev"
+debug = true
+
+[profile.debug.package."*"]
+debug = true
+
+[lints.rust]
+deprecated = "warn"
+missing_debug_implementations = "warn"
+unsafe_code = "warn"
+
+[lints.clippy]
+cargo = { level = "warn", priority = -1 }
+cargo_common_metadata = "allow"
+multiple_crate_versions = "allow"
+
+nursery = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+missing_errors_doc = "allow"
+must_use_candidate = "allow"
+
+arithmetic_side_effects = "warn"
+dbg_macro = "warn"
+indexing_slicing = "warn"
+let_underscore_must_use = "warn"
+panic = "warn"
+panic_in_result_fn = "warn"
+string_slice = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "warn"
+unimplemented = "warn"
+unreachable = "warn"
+unused_result_ok = "warn"
+unwrap_used = "warn"

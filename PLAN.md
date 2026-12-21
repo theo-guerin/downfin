@@ -1,6 +1,7 @@
 # Downfin project plan
 
-Status: Planning  
+Status: Implementation in progress
+
 Last updated: 2026-12-21
 
 This document records the application's requirements, design decisions, implementation plan, and current progress. Keep it up to date as the project develops. The requirements reflect the discussions so far and the decisions still open are identified below.
@@ -53,12 +54,12 @@ Browsing the contents of the 1fichier account, expanding support to other downlo
 | Database | SQLite with SQLx | Persistent job state, import history, metadata decisions, and sessions. |
 | Frontend | Askama, HTMX, and CSS | Server-rendered pages, forms, and dynamic progress updates. |
 | Authentication | Jellyfin API with server-side sessions | Use existing Jellyfin administrator accounts. `tower-sessions` is a candidate for session handling. |
-| Filename parsing | `parse-torrent-title` | First candidate for parsing generated and release-style names. Evaluate against real filenames before committing to it. |
+| Filename parsing | `parse-torrent-title` with supplemental rules | Extract search hints from release-style filenames and detect cases that require review. |
 | Archive extraction | 7-Zip (`7zz`) | Inspect and extract supported archives, including encrypted archives. |
 | Logging | `tracing` and `tracing-subscriber` | Structured service logs and job diagnostics. |
 | Deployment | Docker Compose | Separate ARM64 deployment with a configurable Jellyfin API base URL, following Upfin. |
 
-Rust is the user's preferred language. GuessIt is a mature Python fallback if the selected Rust parser proves insufficient. The exact parser will be finalized after the filename evaluation.
+Rust is the user's preferred language. Filename validation confirmed `parse-torrent-title` 2.0.15 as the initial parser. Downfin supplements it with edition and alternate-title hints and conservative checks for ambiguous numbering. GuessIt remains a potential fallback if future files expose significant gaps.
 
 Relevant references: [Axum](https://docs.rs/axum/latest/axum/), [Askama](https://docs.rs/askama/latest/askama/), [tower-sessions](https://docs.rs/tower-sessions/latest/tower_sessions/), [Rust filename parser](https://docs.rs/parse-torrent-title/latest/parse_torrent_title/), [GuessIt](https://guessit-io.github.io/guessit/api/), [7-Zip for Linux](https://www.7-zip.org/download.html).
 
@@ -122,6 +123,10 @@ Address lint warnings through idiomatic code when practical. Allow exceptions on
 - Investigate relevant advisories and select a patched or otherwise appropriate alternative. Record material audit limitations or outstanding risks rather than treating an unavailable check or the absence of known advisories as a guarantee of security.
 
 The [RustSec Advisory Database](https://rustsec.org/) provides the vulnerability data used by `cargo audit`.
+
+The initial dependency review on 2026-12-21 covered the upstream projects and RustSec advisories for the parser, regex, Reqwest, Serde, `serde_json`, `thiserror`, Tokio, `url`, UUID, and the Axum and tempfile test dependencies. Selected patched versions of `serde_json`, `url`, and Tokio. `cargo audit` 0.23.0 scanned 185 packages against the current advisory database and reported zero vulnerabilities and one maintenance warning. The parser depends on `chrono` 0.4.46 with default features disabled for date parsing. RustSec flags it as unmaintained, with no patched version available. Retain the evaluated parser provisionally, monitor this warning, and review an upstream migration or alternative before release. [Serde JSON advisory](https://rustsec.org/advisories/RUSTSEC-2026-0650.html), [URL advisory](https://rustsec.org/advisories/RUSTSEC-2026-0592.html), [Tokio advisory](https://rustsec.org/advisories/RUSTSEC-2026-0384.html), [Chrono advisory](https://rustsec.org/advisories/RUSTSEC-2026-0543.html).
+
+The official 7-Zip 26.06 release was reviewed against published security advisories and used for local archive validation. The binary was downloaded from the upstream release into a temporary directory and its SHA-256 verified. The development machine's installed distribution build omits RAR decoders. Use the official full `7zz` build for deployment, and verify the ARM64 artifact and current advisories during packaging. [Upstream release](https://github.com/ip7z/7zip/releases/tag/26.06), [7-Zip security advisory](https://securitylab.github.com/advisories/GHSL-2026-115_GHSL-2026-122_7-zip/).
 
 #### Development troubleshooting
 
@@ -220,6 +225,8 @@ Use the premium API endpoints for file information and download token generation
 
 Each Downfin instance uses a single premium 1fichier API key supplied through the required `FICHIER_API_KEY` environment variable. All authenticated Jellyfin administrators' jobs use this shared credential. File information and download authorization are requested by the submitted file's link, regardless of which 1fichier account uploaded it. The download workflow must not depend on enumerating the account's own files or checking that it owns the remote object. Report unavailable, restricted, or otherwise inaccessible links clearly. The submitting Jellyfin account is recorded for attribution, and every administrator can view and manage the shared queue. Keep the key in server configuration and exclude it from per-user records, job records, and the web interface.
 
+The initial client accepts `1fichier.com` file links in the `/?FILE_ID` format, normalizes `www`, HTTP links and affiliate parameters to the canonical HTTPS URL, and uses `https://api.1fichier.com/v1/` with bearer authentication. File information takes the link as JSON `url`. Token generation takes `url` and `single: 1`. The transfer client validates HTTPS destinations and redirects within the provider domain, rejects nonpublic DNS resolutions, and checks the declared and received sizes. Missing or unusable file sizes are reported before admission. Coordinate API request pacing and transient retries at the worker stage. The live provider contract still requires the user's deployment verification.
+
 The 1fichier file information response includes a `size` field for the remote object, as demonstrated by rclone's [file information request](https://github.com/rclone/rclone/blob/master/backend/fichier/api.go) and [response structure](https://github.com/rclone/rclone/blob/master/backend/fichier/structs.go). This allows Downfin to reserve the download's declared byte size before fetching its contents. When provided, also validate the HTTP download response's `Content-Length` and the actual bytes received. If the file information is unavailable, handle the error or use a reliable response length before streaming, with bounded reservation logic for genuinely unknown lengths. Derive the expected API contract from documented behavior and published implementations, and exercise file sizes, authorization, external-account shared links, and errors with local mocked responses. Real-provider verification is reserved for the user's own deployment testing.
 
 For a direct video, the download size also represents the video data to import. For an archive, the file information describes the compressed archive on 1fichier. The supported media is already encoded and compressed, so an archive's contents are expected to be of a comparable size to the archive. Initially allow a conservative extra 10% above the compressed archive size for the estimated extracted contents and eventual media HDD capacity. This is a planning estimate, not a bound on decompression. Determine the total uncompressed size of the selected video entries through local archive inspection after downloading and before extracting, and adjust the HDD reservation to those actual sizes. Keep accounting for the downloaded archive on the main disk while extracted files are present on the HDD.
@@ -238,7 +245,7 @@ Use the 7-Zip command-line tool installed in the container. It supports the requ
 - For an encrypted archive, transition the job to `waiting_for_password`. Ask the user for a password and retry inspection or extraction with the existing downloaded archive. A rejected password returns the job to the same waiting state. Passwords must be excluded from persistent history and logs.
 - Distinguish invalid or corrupt archives, unsupported formats, failed integrity checks, and insufficient disk space from a missing password whenever the extractor provides enough information.
 
-Retain the archive or the required staged media until all its items have been imported, intentionally skipped, or discarded by the user. An interrupted or failed extraction must never be treated as a successful import. Determine the exact safe 7-Zip invocation and password input mechanism during the extraction milestone, including encrypted ZIP, RAR, and 7z tests.
+Retain the archive or the required staged media until all its items have been imported, intentionally skipped, or discarded by the user. An interrupted or failed extraction must never be treated as a successful import. The initial local validation uses the archive's file signature to select an explicit 7-Zip format, a bounded `l -slt` listing, and literal entry selection with `x -so` to stream validated content into caller-owned staging. Pass an archive password over the subprocess's standard input and close it to signal EOF. This works for the tested ZIP, RAR and 7z encryption modes. Single-pass extraction of multiple selected files in solid archives and coordinated disk reservations remain part of the extraction milestone.
 
 ### 5.3. Filename parsing
 
@@ -314,7 +321,7 @@ The search request for the supplied Game of Thrones filename would use the parse
 }
 ```
 
-Include the parsed production year in the search when available. Model `Name`, `ProductionYear`, `ProviderIds`, `ImageUrl`, and `Overview` according to their API availability, handling absent optional values gracefully. Search results may refer to the same work through multiple providers. Use shared provider IDs to deduplicate them and preserve the selected identity.
+Include the parsed production year as `SearchInfo.Year` when available. Jellyfin uses `ProductionYear` in its results. Model `Name`, `ProductionYear`, `ProviderIds`, `ImageUrl`, and `Overview` according to their API availability, handling absent optional values gracefully. Search results may refer to the same work through multiple providers. Use shared provider IDs to deduplicate them and preserve the selected identity. [Jellyfin movie lookup fields](https://typescript-sdk.jellyfin.org/interfaces/generated-client.MovieInfo.html)
 
 Search an existing library first or otherwise reuse its confirmed matching record and path when the canonical identity is known. Search remote metadata if the title is unknown locally. Reuse a confirmed series match across episodes and retain confirmed mappings for future imports.
 
@@ -595,16 +602,22 @@ Work in dependency order, keeping this checklist current and recording significa
 
 ### Milestone 1 – Technical validation
 
-- [ ] Evaluate `parse-torrent-title` against the user's supplied filename corpus and additional difficult cases.
-- [ ] Decide whether the Rust parser needs supplementary rules or a different parser based on that evaluation.
-- [ ] Verify 7-Zip inspection, extraction, and password handling for ZIP, RAR, and 7z using small test archives.
-- [ ] Derive the 1fichier API contract from published references and verify file details, download authorization, shared external-account links, download size handling, and provider errors against local mocks.
-- [ ] Verify Jellyfin remote search, local lookup, administrator login, episode lookup, and library notification behavior against local mock services and published API contracts.
+- [x] Evaluate `parse-torrent-title` against the user's supplied filename corpus and additional difficult cases.
+- [x] Decide whether the Rust parser needs supplementary rules or a different parser based on that evaluation.
+- [x] Verify 7-Zip inspection, extraction, and password handling for ZIP, RAR, and 7z using small test archives.
+- [x] Derive the 1fichier API contract from published references and verify file details, download authorization, shared external-account links, download size handling, and provider errors against local mocks.
+- [x] Verify Jellyfin remote search, local lookup, administrator login, episode lookup, and library notification behavior against local mock services and published API contracts.
+
+Technical validation produced reusable Rust modules for the filename parser, archive inspection and selected-entry extraction, 1fichier API and bounded downloads, and the Jellyfin client. The raw parser produced the expected primary titles for 10 of the 12 supplied filenames and the correct season/episode numbers for all seven series examples. The supplementary edition and alternate-title rules cover the remaining two movie filenames, and all 12 supplied fixtures now pass. Extra tests cover remakes, numbered movie titles, repeated or unsupported episode numbering, and generic filenames.
+
+All 20 local tests passed, including ZipCrypto and AES ZIP, encrypted RAR4/RAR5 and 7z, encrypted archive headers, literal nested name selection, corrupt archives and CRC failures, size bounds, path and link rejection, and mocked API calls using fake credentials. RAR fixtures are small upstream synthetic test files with their accompanying license. The 1fichier tests simulate both account-owned and externally shared links. Jellyfin tests cover administrator rejection, user-token revalidation and logout, metadata searches, episode lookup, and library notification requests. The clients still need integration with the application and background workers.
+
+Reproduce the archive checks with `SEVEN_ZIP=/path/to/7zz cargo test --locked --test archives -- --ignored`. With official `7zz` on `PATH` or `SEVEN_ZIP` set, `cargo test --locked -- --include-ignored` runs the full suite. Mock HTTP tests require permission to bind to local loopback ports. Local formatting and `cargo clippy --locked --all-targets -- -D warnings` passed using the specified lint levels and profiles. The development sandbox also required disabling the compiler cache for the C dependency build with `CCACHE_DISABLE=1` for the affected commands.
 
 ### Milestone 2 – Application foundation
 
 - [ ] Create the Rust application, Axum server, Askama templates, configuration, and logging.
-- [ ] Apply the specified Cargo profiles and lints and review the security of the selected dependencies.
+- [ ] Apply the specified Cargo profiles and lints and review the security of the selected dependencies. Profiles and lints are in place and the initial lockfile was audited. Review and audit the foundation's remaining web and database dependencies when added.
 - [ ] Add SQLite migrations and persistent job, item, match, and session records.
 - [ ] Implement Jellyfin administrator authentication, authorization, and session lifecycle.
 - [ ] Implement the background scheduler, durable job queue, concurrent download slots, and single extraction slot.
@@ -646,9 +659,8 @@ These details can be finalized as their relevant implementation milestone begins
 
 | Topic | Current direction |
 | --- | --- |
-| Filename parser | Prefer the Rust candidate. Validate accuracy against the twelve supplied filenames before choosing supplemental rules or GuessIt. |
 | Matching criteria | Conservative automatic import, with review for uncertainty. Establish precise rules from representative results. |
-| Archive passwords | 7-Zip extraction with an interactive job password prompt. Verify safe password submission and supported encryption modes. |
+| Archive processing | Password submission over stdin is verified. Complete the interactive job password flow, efficient solid-archive batch extraction, and storage-aware limits during implementation. |
 | Storage and throughput defaults | Proposed three simultaneous main-disk downloads, exclusive archive extraction to `/media/downloads` on the HDD, at least 10 GB free on the main filesystem, a proposed 20 GB media HDD reserve, and an initial 10% archive expansion estimate. Tune using actual free capacity, network throughput, and media volume behavior. |
 | Environment verification | The supplied Jellyfin configuration uses `/mnt/media`, published port `8096`, and UID/GID `1000:1000`. The user will verify their installed Jellyfin version, configured API base URL's reachability, filesystem type, live available space, and ARM64 deployment themselves. Agents use local simulated environments. |
 | Deployment bind address and port | Keep the Downfin host address and HTTP port configurable for LAN and VPN access. |
@@ -673,3 +685,4 @@ These details can be finalized as their relevant implementation milestone begins
 | 2026-12-20 | Confirmed that submitted 1fichier file links can belong to other accounts, including friends' shared files. Restricted agent-run development and testing to local fake credentials, fixtures, and mock services. Actual Raspberry Pi deployment and live-service verification are performed by the user. |
 | 2026-12-21 | Created nine linked HTML UX mockups with shared responsive CSS and fictional data for review before implementation. Checked local links, navigation, form markup, JavaScript syntax, and the metadata preview in a simulated DOM. Browser rendering and application milestones remain pending. |
 | 2026-12-21 | Confirmed a dark-only interface requirement and converted all nine mockups to a shared dark palette, including native form controls. |
+| 2026-12-21 | Completed Milestone 1 locally. Initialized the Rust crate with the required profiles and lints. Selected the Rust filename parser with supplementary rules, implemented reusable 7-Zip and HTTP integration modules, and passed all 20 tests plus formatting and Clippy. Recorded the RustSec maintenance warning for the parser's `chrono` dependency. The next milestone is the Axum application, configuration, SQLite persistence, administrator sessions and scheduler. Raspberry Pi and live-service tests remain pending. |
