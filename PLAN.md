@@ -1,19 +1,20 @@
 # Downfin project plan
 
 Status: Planning  
-Last updated: 2026-12-20
+Last updated: 2026-12-21
 
 This document records the application's requirements, design decisions, implementation plan, and current progress. Keep it up to date as the project develops. The requirements reflect the discussions so far and the decisions still open are identified below.
 
 ## 1. Purpose
 
-Downfin is a self-hosted web application that imports a user's personal movie and series collection from their premium 1fichier account into a Jellyfin media library.
+Downfin is a self-hosted web application that imports movies and series from authorized 1fichier file links into a Jellyfin media library, using the instance's configured premium account. Submitted links may refer to the user's own uploaded files or accessible files shared by friends and other accounts.
 
 The application should remove the manual steps of downloading large files, extracting archives, identifying the media, renaming it, and placing it in the appropriate directory. A user should be able to submit a link, leave the page, and return later to see the result or resolve any issue that requires their input.
 
 ### Target environment
 
 - Raspberry Pi 5 running Docker, with Downfin in its own Compose deployment alongside the existing Jellyfin deployment.
+- The user performs the actual Raspberry Pi deployment and on-device verification themselves. All development and agent-run testing takes place locally using fake values and disposable test fixtures or services.
 - Access over the user's home network or VPN.
 - All Jellyfin administrator accounts can view and manage all jobs.
 - The 1 TB media drive is mounted at `/mnt/media` on the host and shared with containers at `/media`. The existing library roots are `/media/movies` and `/media/series`.
@@ -25,7 +26,7 @@ The application should remove the manual steps of downloading large files, extra
 
 | Feature | Expected behavior |
 | --- | --- |
-| Downloads | Accept 1fichier file links and download concurrently using the instance's configured premium API key. Retry unsuccessful transfers from the beginning. |
+| Downloads | Accept accessible 1fichier file links, including links hosted by other accounts, and download concurrently using the instance's configured premium API key. Retry unsuccessful transfers from the beginning. |
 | Direct videos | Import video files linked through 1fichier. |
 | Archives | Import videos from single-file ZIP, RAR, and 7z archives, including videos in nested directories. |
 | Encrypted archives | Ask the user for an archive password when required and resume processing after it is provided. |
@@ -124,7 +125,7 @@ The [RustSec Advisory Database](https://rustsec.org/) provides the vulnerability
 
 #### Development troubleshooting
 
-Keep the user's environment intact. Investigate development and setup failures with targeted, reversible attempts grounded in the observed error. If a problem becomes difficult to resolve or requires ambiguous or potentially destructive changes to the existing system, discuss the blocker with the user before attempting those changes. Explain the error, what has been tried, and the help or information needed. Ask clarifying questions when they would prevent a costly wrong turn. Continue independent project work where practical and record unverified or blocked milestone items honestly. Follow the detailed troubleshooting guidance in [AGENTS.md](AGENTS.md#troubleshooting-and-development-environment).
+Keep the user's environment intact. Investigate development and setup failures with targeted, reversible attempts grounded in the observed error. If a problem becomes difficult to resolve or requires ambiguous or potentially destructive changes to the existing system, discuss the blocker with the user before attempting those changes. Explain the error, what has been tried, and the help or information needed. Ask clarifying questions when they would prevent a costly wrong turn. Continue independent project work where practical and record unverified or blocked milestone items honestly. Keep all agent-run tests local and use fake credentials and services. The user's actual Raspberry Pi and live service accounts are outside the development and testing boundary. Follow the detailed troubleshooting guidance in [AGENTS.md](AGENTS.md#troubleshooting-and-development-environment).
 
 ## 4. Architecture
 
@@ -208,7 +209,7 @@ Each submitted link is represented by a job. Each eligible video discovered in a
 
 ### 5.1. Downloading
 
-1. Validate and normalize the submitted link. Only supported 1fichier file URLs are accepted.
+1. Validate and normalize the submitted link. Only supported 1fichier file URLs are accepted, including files shared from another 1fichier account.
 2. Obtain the filename and download size in bytes using `POST /file/info.cgi` before starting the transfer.
 3. Check and reserve the main filesystem's download capacity and the media HDD's expected extraction and library capacity. Defer the job if insufficient space is available.
 4. Request an authorized download URL with the instance's premium API key.
@@ -217,9 +218,9 @@ Each submitted link is represented by a job. Each eligible video discovered in a
 
 Use the premium API endpoints for file information and download token generation. Handle provider errors, expired URLs, unavailable links, rate limits, timeouts, and transient network failures. Retry transient errors with bounded backoff and resolve a fresh authorized URL when necessary. Partial transfers are restarted from the beginning on retry. Completed, validated staged downloads can be reused by later processing stages. The user does not use password-protected 1fichier links, so report such a link as a clear provider error if submitted accidentally. Password handling for encrypted archive contents remains supported.
 
-Each Downfin instance uses a single premium 1fichier API key supplied through the required `FICHIER_API_KEY` environment variable. All authenticated Jellyfin administrators' jobs use this shared credential. The submitting account is recorded for attribution, and every administrator can view and manage the shared queue. Keep the key in server configuration and exclude it from per-user records, job records, and the web interface.
+Each Downfin instance uses a single premium 1fichier API key supplied through the required `FICHIER_API_KEY` environment variable. All authenticated Jellyfin administrators' jobs use this shared credential. File information and download authorization are requested by the submitted file's link, regardless of which 1fichier account uploaded it. The download workflow must not depend on enumerating the account's own files or checking that it owns the remote object. Report unavailable, restricted, or otherwise inaccessible links clearly. The submitting Jellyfin account is recorded for attribution, and every administrator can view and manage the shared queue. Keep the key in server configuration and exclude it from per-user records, job records, and the web interface.
 
-The 1fichier file information response includes a `size` field for the remote object, as demonstrated by rclone's [file information request](https://github.com/rclone/rclone/blob/master/backend/fichier/api.go) and [response structure](https://github.com/rclone/rclone/blob/master/backend/fichier/structs.go). This allows Downfin to reserve the download's declared byte size before fetching its contents. When provided, also validate the HTTP download response's `Content-Length` and the actual bytes received. If the file information is unavailable, handle the error or use a reliable response length before streaming, with bounded reservation logic for genuinely unknown lengths. Verify the precise API contract, file sizes, download authorization, and error handling early against the user's premium access.
+The 1fichier file information response includes a `size` field for the remote object, as demonstrated by rclone's [file information request](https://github.com/rclone/rclone/blob/master/backend/fichier/api.go) and [response structure](https://github.com/rclone/rclone/blob/master/backend/fichier/structs.go). This allows Downfin to reserve the download's declared byte size before fetching its contents. When provided, also validate the HTTP download response's `Content-Length` and the actual bytes received. If the file information is unavailable, handle the error or use a reliable response length before streaming, with bounded reservation logic for genuinely unknown lengths. Derive the expected API contract from documented behavior and published implementations, and exercise file sizes, authorization, external-account shared links, and errors with local mocked responses. Real-provider verification is reserved for the user's own deployment testing.
 
 For a direct video, the download size also represents the video data to import. For an archive, the file information describes the compressed archive on 1fichier. The supported media is already encoded and compressed, so an archive's contents are expected to be of a comparable size to the archive. Initially allow a conservative extra 10% above the compressed archive size for the estimated extracted contents and eventual media HDD capacity. This is a planning estimate, not a bound on decompression. Determine the total uncompressed size of the selected video entries through local archive inspection after downloading and before extracting, and adjust the HDD reservation to those actual sizes. Keep accounting for the downloaded archive on the main disk while extracted files are present on the HDD.
 
@@ -323,7 +324,7 @@ References: [Jellyfin remote search controller](https://github.com/jellyfin/jell
 
 ### 5.5. Automatic matching and manual review
 
-Automatic import is appropriate only when the parsed media type and a single canonical candidate agree. Prefer stable provider IDs, confirmed mappings, or an exact normalized title match with a compatible year. Require the season and episode number for standard episode imports. When Jellyfin provides episode metadata, use it to validate the numbering. Avoid guessing solely from result order or popularity. Define the precise matching rules using the filename corpus and real Jellyfin search examples.
+Automatic import is appropriate only when the parsed media type and a single canonical candidate agree. Prefer stable provider IDs, confirmed mappings, or an exact normalized title match with a compatible year. Require the season and episode number for standard episode imports. When Jellyfin provides episode metadata, use it to validate the numbering. Avoid guessing solely from result order or popularity. Define the precise matching rules using the filename corpus and representative local mock Jellyfin search responses based on the published API.
 
 Send an item to manual review when results are ambiguous, incomplete, inconsistent with the filename, or unavailable. The review interface must provide the following information and controls.
 
@@ -444,7 +445,9 @@ Use the authenticated Jellyfin user ID to attribute each job to its submitter ac
 
 ## 7. Web interface
 
-Build a responsive server-rendered interface that works well on desktop and phone browsers.
+Build a responsive server-rendered interface that works well on desktop and phone browsers. Use a dark theme exclusively, including forms, status indicators, and native browser controls.
+
+Pre-implementation UX mockups are available under [mockups/](mockups/index.html). They cover login, the dashboard, active download details, archive job details, password entry, metadata review, duplicate resolution, history, and failed-job details using fictional data and local demonstration interactions. The layouts are proposals awaiting user review.
 
 ### Login
 
@@ -569,12 +572,14 @@ Publish the web service on a suitable host address and port for the user's LAN a
 
 ## 10. Verification strategy
 
-Use small generated fixtures and mocked HTTP responses for repeatable automated verification. Real media files and secrets should stay outside the repository. Tests should exercise the following behaviors.
+Perform all development and agent-run verification locally. Use generated test files, small synthetic archives, fake API keys and passwords, temporary directories representing both storage volumes, and mocked HTTP services for Jellyfin and 1fichier. Where useful, a disposable local instance can supplement mocks. Test client configuration should allow controlled local mock endpoints while production retains provider URL validation and download destination restrictions. Do not connect to the actual Raspberry Pi, the user's live Jellyfin server, or their live 1fichier account during development or tests. Keep real media files, private links, and genuine credentials outside the repository and test fixtures.
+
+Tests should exercise the following behaviors.
 
 - Common and ambiguous filenames, including the user's example, release years, and episode numbering.
 - Canonical naming and sanitization, path containment, and provider-ID matching.
 - ZIP, RAR, and 7z inspection and extraction, including password-required, incorrect password, nested paths, corrupt archives, and unsafe entries.
-- HTTP download streaming, interrupted transfers and retries from the beginning, token refresh, rate limits, password-protected source link errors, and clean error handling.
+- HTTP download streaming from accessible links hosted by the premium account or other accounts, interrupted transfers and retries from the beginning, token refresh, rate limits, password-protected or inaccessible source link errors, and clean error handling.
 - Jellyfin administrator authentication, rejection of ordinary users and expired sessions, CSRF protection, and successful shared job management by different administrators.
 - Multiple concurrent downloads, exclusive archive extraction, multiple episodes in one archive, partial import success, and password and review states that release execution slots.
 - Separate main-disk and media-HDD reservations with concurrent writers, enforcement of the 10 GB main-disk free-space floor, waiting jobs that automatically become eligible when storage is released, insufficient permanent library capacity, retained failed downloads, and recovery across a restart.
@@ -582,7 +587,7 @@ Use small generated fixtures and mocked HTTP responses for repeatable automated 
 - Duplicate media skip and confirmed replacement, interrupted publication, disk exhaustion, and preservation of existing media if a replacement fails.
 - Shared download and storage dashboard, browser progress display, manual review, and operation after the browser is closed.
 
-Validate the complete path on the Raspberry Pi with small, authorized sample archives and direct video links when the necessary credentials and test files are available. Confirm that Jellyfin recognizes the final files, existing media is preserved, and restart recovery works. Record which integration tests have been performed in the progress section.
+Provide reproducible deployment instructions and a verification checklist for the user to run themselves on the Raspberry Pi with their genuine credentials, storage, and Jellyfin instance. The checklist should cover connection and authentication, an accessible test link, successful media import and Jellyfin indexing, filesystem permissions, preservation of existing media, and restart recovery. Record local validation separately from the user's reported on-device results. Do not describe live compatibility as verified until the user has confirmed it.
 
 ## 11. Implementation milestones
 
@@ -593,8 +598,8 @@ Work in dependency order, keeping this checklist current and recording significa
 - [ ] Evaluate `parse-torrent-title` against the user's supplied filename corpus and additional difficult cases.
 - [ ] Decide whether the Rust parser needs supplementary rules or a different parser based on that evaluation.
 - [ ] Verify 7-Zip inspection, extraction, and password handling for ZIP, RAR, and 7z using small test archives.
-- [ ] Verify 1fichier premium file details, download authorization, download size accuracy, and provider error handling.
-- [ ] Verify the installed Jellyfin version's remote search, local lookup, administrator login, episode lookup, and library notification behavior.
+- [ ] Derive the 1fichier API contract from published references and verify file details, download authorization, shared external-account links, download size handling, and provider errors against local mocks.
+- [ ] Verify Jellyfin remote search, local lookup, administrator login, episode lookup, and library notification behavior against local mock services and published API contracts.
 
 ### Milestone 2 – Application foundation
 
@@ -631,7 +636,8 @@ Work in dependency order, keeping this checklist current and recording significa
 
 - [ ] Create the Docker image, separate Compose example with configurable Jellyfin API base URL, and configuration documentation.
 - [ ] Build and verify the image for ARM64.
-- [ ] Test the complete import workflow against Jellyfin and confirm filesystem permissions on the Raspberry Pi.
+- [ ] Verify the complete import workflow locally with synthetic archives, fake credentials, mock services, and temporary library directories.
+- [ ] Provide the user with deployment and on-device verification instructions. Record user-reported Raspberry Pi results when available.
 - [ ] Record known limitations and outstanding work.
 
 ## 12. Outstanding decisions
@@ -644,7 +650,7 @@ These details can be finalized as their relevant implementation milestone begins
 | Matching criteria | Conservative automatic import, with review for uncertainty. Establish precise rules from representative results. |
 | Archive passwords | 7-Zip extraction with an interactive job password prompt. Verify safe password submission and supported encryption modes. |
 | Storage and throughput defaults | Proposed three simultaneous main-disk downloads, exclusive archive extraction to `/media/downloads` on the HDD, at least 10 GB free on the main filesystem, a proposed 20 GB media HDD reserve, and an initial 10% archive expansion estimate. Tune using actual free capacity, network throughput, and media volume behavior. |
-| Environment verification | The supplied Jellyfin configuration uses `/mnt/media`, published port `8096`, and UID/GID `1000:1000`. Confirm the installed Jellyfin version, configured API base URL's reachability, filesystem type, live available space, and ARM64 environment during integration testing. |
+| Environment verification | The supplied Jellyfin configuration uses `/mnt/media`, published port `8096`, and UID/GID `1000:1000`. The user will verify their installed Jellyfin version, configured API base URL's reachability, filesystem type, live available space, and ARM64 deployment themselves. Agents use local simulated environments. |
 | Deployment bind address and port | Keep the Downfin host address and HTTP port configurable for LAN and VPN access. |
 
 ## 13. Progress and decisions log
@@ -664,3 +670,6 @@ These details can be finalized as their relevant implementation milestone begins
 | 2026-12-20 | Established idiomatic and simple Rust as a coding requirement, recorded the exact Cargo build profiles and lint settings, and required reasoned lint exceptions and dependency security checks. |
 | 2026-12-20 | Clarified that lint exceptions require substantive, case-specific justification. Convenience or reduced implementation effort alone is insufficient. |
 | 2026-12-20 | Added development troubleshooting guidance requiring targeted, reversible investigation, preservation of the user's existing setup, and early communication and questions when difficult or risky setup failures require the user's help. |
+| 2026-12-20 | Confirmed that submitted 1fichier file links can belong to other accounts, including friends' shared files. Restricted agent-run development and testing to local fake credentials, fixtures, and mock services. Actual Raspberry Pi deployment and live-service verification are performed by the user. |
+| 2026-12-21 | Created nine linked HTML UX mockups with shared responsive CSS and fictional data for review before implementation. Checked local links, navigation, form markup, JavaScript syntax, and the metadata preview in a simulated DOM. Browser rendering and application milestones remain pending. |
+| 2026-12-21 | Confirmed a dark-only interface requirement and converted all nine mockups to a shared dark palette, including native form controls. |
