@@ -20,7 +20,9 @@ use uuid::Uuid;
 use crate::{
     archive::{Archive, ArchiveEntry, ArchiveError, MAX_BATCH_NAMES},
     config::Config,
-    db::{Database, DbError, DiscoveredItem, ItemState, Job, JobState, MediaItem, Step},
+    db::{
+        Database, DbError, DiscoveredItem, ItemState, Job, JobState, MediaItem, Step, retry_busy,
+    },
     fichier::{FichierError, FileInfo, FileLink},
     identify::{self, Candidate, Metadata},
     importer::{self, Conflict, ImportError, Publication, Recovery},
@@ -240,7 +242,14 @@ impl Jobs {
         }
         while tasks.len() < limit {
             let _guard = self.0.actions.lock().await;
-            let Some(job) = self.0.db.claim(step).await? else {
+            let claimed = match self.0.db.claim(step).await {
+                Err(error) if error.is_busy() => {
+                    tracing::warn!(step = step.label(), %error, "database busy; deferring job claims");
+                    break;
+                }
+                result => result?,
+            };
+            let Some(job) = claimed else {
                 break;
             };
             let jobs = self.clone();
@@ -278,6 +287,11 @@ impl Jobs {
         let (step, state, delay) = match &error {
             JobError::Cancelled => (job.step, JobState::Cancelled, Duration::ZERO),
             JobError::MissingSource => (Step::Download, JobState::Failed, Duration::ZERO),
+            JobError::Database(error) | JobError::Stage(StageError::Database(error))
+                if error.is_busy() =>
+            {
+                (job.step, JobState::Queued, Duration::from_secs(1))
+            }
             JobError::Storage(StorageError::Waiting { .. })
             | JobError::Stage(StageError::Storage(StorageError::Waiting { .. })) => {
                 (job.step, JobState::WaitingForSpace, SPACE_RECHECK)
@@ -295,9 +309,13 @@ impl Jobs {
                 (job.step, JobState::WaitingForPassword, Duration::ZERO)
             }
             JobError::Provider(error) if job.step == Step::Download && error.transient() => {
-                let attempt = self.0.db.attempt(job.id).await?;
+                let attempt =
+                    retry_busy("recording download retry", || self.0.db.attempt(job.id)).await?;
                 if matches!(error, FichierError::SizeMismatch { .. }) {
-                    self.0.db.invalidate_info(job.id).await?;
+                    retry_busy("invalidating download size", || {
+                        self.0.db.invalidate_info(job.id)
+                    })
+                    .await?;
                 }
                 if attempt < self.0.config.limits.download_attempts {
                     let delay = if matches!(error, FichierError::RateLimited) {
@@ -313,7 +331,7 @@ impl Jobs {
             _ => (job.step, JobState::Failed, Duration::ZERO),
         };
         let _guard = self.0.actions.lock().await;
-        if state == JobState::WaitingForSpace && step != Step::Download {
+        if matches!(state, JobState::WaitingForSpace | JobState::Queued) && step != Step::Download {
             self.0.storage.defer_processing(job.id)?;
         } else {
             self.0.storage.release(job.id)?;
@@ -321,10 +339,12 @@ impl Jobs {
         if state.terminal() {
             self.0.passwords.lock().await.remove(&job.id);
         }
-        self.0
-            .db
-            .transition(job.id, step, state, Some(detail), delay)
-            .await?;
+        retry_busy("recording job failure", || {
+            self.0
+                .db
+                .transition(job.id, step, state, Some(detail), delay)
+        })
+        .await?;
         self.release_cancelled(job.id).await
     }
 
@@ -339,10 +359,12 @@ impl Jobs {
         if state != JobState::Queued {
             self.0.storage.release(job)?;
         }
-        self.0
-            .db
-            .transition(job, step, state, detail, Duration::ZERO)
-            .await?;
+        retry_busy("recording job state", || {
+            self.0
+                .db
+                .transition(job, step, state, detail, Duration::ZERO)
+        })
+        .await?;
         self.release_cancelled(job).await?;
         if state.terminal() {
             self.0.passwords.lock().await.remove(&job);
@@ -351,10 +373,7 @@ impl Jobs {
     }
 
     async fn release_cancelled(&self, job: Uuid) -> Result<(), JobError> {
-        if self
-            .0
-            .db
-            .job(job)
+        if retry_busy("reading job state", || self.0.db.job(job))
             .await?
             .is_some_and(|job| job.state == JobState::Cancelled)
         {

@@ -1,5 +1,7 @@
 use std::{
-    fmt, fs, io,
+    fmt, fs,
+    future::Future,
+    io,
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
     sync::Arc,
@@ -38,6 +40,36 @@ pub enum DbError {
     Json(#[from] serde_json::Error),
     #[error("the replacement download contains different media from the original job")]
     SourceChanged,
+}
+
+impl DbError {
+    pub(crate) fn is_busy(&self) -> bool {
+        match self {
+            // SQLite's extended result codes retain the primary code in the low byte.
+            Self::Sql(sqlx::Error::Database(error)) => error
+                .code()
+                .and_then(|code| code.parse::<i32>().ok())
+                .is_some_and(|code| code & 0xff == 5),
+            // A blocked query can also make other callers time out waiting for the pool.
+            Self::Sql(sqlx::Error::PoolTimedOut) => true,
+            _ => false,
+        }
+    }
+}
+
+pub(crate) async fn retry_busy<T, F: Future<Output = Result<T, DbError>>>(
+    operation: &str,
+    mut run: impl FnMut() -> F,
+) -> Result<T, DbError> {
+    loop {
+        match run().await {
+            Err(error) if error.is_busy() => {
+                tracing::warn!(operation, %error, "database busy; retrying");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            result => return result,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -272,7 +304,12 @@ impl Database {
             .busy_timeout(Duration::from_secs(5))
             .disable_statement_logging();
         let pool = SqlitePoolOptions::new()
-            .max_connections(4)
+            // SQLite has one writer. Downfin owns this database exclusively and
+            // only holds connections for short queries and transactions.
+            .max_connections(1)
+            .idle_timeout(None)
+            .max_lifetime(None)
+            .test_before_acquire(false)
             .connect_with(options)
             .await?;
         sqlx::migrate!("./migrations").run(&pool).await?;
@@ -686,12 +723,17 @@ impl Database {
     }
 
     pub async fn progress(&self, id: Uuid, bytes: u64) -> Result<(), DbError> {
-        sqlx::query("UPDATE jobs SET downloaded_bytes = ?, updated_at = unixepoch() WHERE id = ?")
+        retry_busy("saving download progress", || async {
+            sqlx::query(
+                "UPDATE jobs SET downloaded_bytes = ?, updated_at = unixepoch() WHERE id = ?",
+            )
             .bind(size(bytes)?)
             .bind(id)
             .execute(&self.pool)
             .await?;
-        Ok(())
+            Ok(())
+        })
+        .await
     }
 
     pub async fn attempt(&self, id: Uuid) -> Result<i64, DbError> {
@@ -704,16 +746,19 @@ impl Database {
     }
 
     pub async fn download_complete(&self, id: Uuid) -> Result<(), DbError> {
-        sqlx::query(
-            "UPDATE jobs SET staged = TRUE, downloaded_bytes = download_size, step = 'inspect',
+        retry_busy("recording completed download", || async {
+            sqlx::query(
+                "UPDATE jobs SET staged = TRUE, downloaded_bytes = download_size, step = 'inspect',
              state = CASE WHEN cancel_requested THEN 'cancelled' ELSE 'queued' END,
              cancel_requested = FALSE, available_at = unixepoch(), updated_at = unixepoch()
              WHERE id = ?",
-        )
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+            )
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+            Ok(())
+        })
+        .await
     }
 
     pub async fn discover(
@@ -812,12 +857,15 @@ impl Database {
     }
 
     pub async fn is_cancelled(&self, id: Uuid) -> Result<bool, DbError> {
-        Ok(sqlx::query_scalar::<_, bool>(
-            "SELECT cancel_requested OR state = 'cancelled' FROM jobs WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_one(&self.pool)
-        .await?)
+        retry_busy("checking cancellation", || async {
+            Ok(sqlx::query_scalar::<_, bool>(
+                "SELECT cancel_requested OR state = 'cancelled' FROM jobs WHERE id = ?",
+            )
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await?)
+        })
+        .await
     }
 
     pub async fn retry(&self, id: Uuid) -> Result<bool, DbError> {

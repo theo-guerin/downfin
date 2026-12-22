@@ -26,6 +26,7 @@ use axum::{
 };
 use reqwest::{Client, Response, redirect::Policy};
 use serde_json::{Value, json};
+use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
 use tempfile::TempDir;
 use tokio::{
     sync::{Mutex, mpsc},
@@ -1344,6 +1345,48 @@ async fn concurrent_downloads_are_bounded_by_the_configured_slots() -> Result<()
         app.wait(id, JobState::Completed).await?;
     }
     assert_eq!(app.provider.maximum.load(Ordering::SeqCst), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn temporary_database_lock_does_not_restart_an_active_download() -> Result<(), Box<dyn Error>>
+{
+    let mut file = MockFile::new("Locked.Movie.2021.mkv", &vec![7; 2 * 1024 * 1024]);
+    file.chunk_delay = Duration::from_millis(300);
+    let app = TestApp::start(HashMap::from([("locked123".to_owned(), file)])).await?;
+    let mut browser = app.browser()?;
+    browser.login("admin").await?;
+    browser.submit("https://1fichier.com/?locked123").await?;
+    app.wait("locked123", JobState::Downloading).await?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while app.provider.transfers("locked123").await == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+
+    // Simulate a competing writer holding SQLite's lock beyond the busy timeout.
+    let options =
+        SqliteConnectOptions::new().filename(app.state.config.paths.data.join("downfin.sqlite3"));
+    let mut connection = SqliteConnection::connect_with(&options).await?;
+    let transaction = connection.begin_with("BEGIN IMMEDIATE").await?;
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    assert!(
+        !app.worker.is_finished(),
+        "scheduler exited while SQLite was busy"
+    );
+    let unauthenticated = app.browser()?;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), unauthenticated.get("login"))
+            .await??
+            .status(),
+        StatusCode::OK
+    );
+    transaction.rollback().await?;
+
+    app.wait("locked123", JobState::Completed).await?;
+    assert_eq!(app.provider.transfers("locked123").await, 1);
+    assert_eq!(browser.get("").await?.status(), StatusCode::OK);
     Ok(())
 }
 

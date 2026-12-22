@@ -1,6 +1,6 @@
 # Downfin project plan
 
-Status: First release implementation, conformity fixes and ARM64 build verified locally; Raspberry Pi and live-service verification pending
+Status: First release implementation and conformity fixes verified locally; database lock recovery fix passes local tests, pending Raspberry Pi rebuild and retest
 
 Last updated: 2026-12-22
 
@@ -456,6 +456,8 @@ Use the authenticated Jellyfin user ID to attribute each job to its submitter ac
 
 Persist an execution step separately from the visible job state, so queued, interrupted and input-wait jobs resume the correct stage. Claim eligible work with an atomic SQLite update. Downfin owns its state directory exclusively while running.
 
+Use one persistent SQLite connection to serialize the short database operations shared by the scheduler, workers and web requests. Network transfers, archive extraction and filesystem work remain concurrent according to their respective limits. A temporary SQLite write lock or connection acquisition timeout defers scheduler claims and is retried during critical progress and state updates. If another worker operation encounters this contention, requeue the affected step with its recoverable artifacts and processing demand intact.
+
 ### Recovery and cancellation
 
 - Persist job state independently of the browser session.
@@ -680,12 +682,15 @@ The final local suite passed all 37 substantive tests with the official 7-Zip 26
 - [x] Verify the complete import workflow locally with synthetic archives, fake credentials, mock services, and temporary library directories.
 - [x] Provide deployment and on-device verification instructions in `README.md`. Record user-reported Raspberry Pi results when available.
 - [x] Record known limitations and outstanding work.
+- [ ] Rebuild the image with the SQLite lock recovery fix and verify the Raspberry Pi no longer restarts during downloads.
 
 The corrected source was cross-built on 2026-12-22 using the existing Buildx builder and loaded locally as `downfin:arm64-verification-20261222` (image ID `sha256:4a1cd3583fd0d12420743c2e2dda728488faaa304c5d3ee0b5b83cfe7e54b06c`). Docker reports Linux ARM64 and UID/GID 1000:1000. An emulated, network-isolated disposable container with fake credentials and temporary writable volumes returned HTTP 200 for `/login`. Its official ARM64 7-Zip 26.06 binary lists both RAR and RAR5 support. The Compose example passed configuration validation with placeholders. The new image’s Debian package inventory exactly matches the package versions reviewed on 2026-12-21. The refreshed RustSec audit passed with the existing `chrono` maintenance warning. Actual Raspberry Pi operation and live-service compatibility remain pending.
 
 ## 12. Outstanding verification and limitations
 
 The user's actual Raspberry Pi, Jellyfin instance and premium 1fichier account remain to be verified using the deployment checklist in `README.md`. Large-file throughput, storage limits during competing external writes, and memory use with large solid archives still need on-device measurements. Local tests use small fixtures and storage admission checks without filling the development disk. Upstream security and maintenance advisories are tracked in Section 3.
+
+On 2026-12-22, the user reported repeated `SQLITE_BUSY` (code 5, `database is locked`) exits on the Raspberry Pi after Downfin logged that it was ready. The deployed checkout was `7840833`, with `/home/theo/downfin/data` on the ext4 system filesystem (`/dev/mmcblk0p2`). The Compose restart policy starts the process again, and interrupted downloads restart from the beginning. A disposable local instance with fake credentials reproduced the same error and exit code 1 by holding a competing SQLite write transaction for just over the configured five-second busy timeout. Downfin now uses a single persistent database connection, defers claims on contention and retries critical progress and state writes. A regression test held a competing write lock for 12 seconds throughout an active mock download, confirmed the login page remained available and verified a successful import with exactly one transfer. All 38 substantive tests (39 entries including the no-op browser demo), formatting and strict Clippy passed locally. The previous ARM64 image predates the lock recovery changes. The exact source of contention on the Raspberry Pi is still unconfirmed. Rebuild and verify on-device with an active download and check that the container restart count remains stable.
 
 The independent conformity review on 2026-12-21 and follow-up on 2026-12-22 identified sample-directory handling, metadata fallback and storage-priority issues. These have been corrected and verified by worker-level regression tests. See [CONFORMITY_REPORT.md](CONFORMITY_REPORT.md) for evidence and release verification.
 
@@ -723,3 +728,4 @@ The independent conformity review on 2026-12-21 and follow-up on 2026-12-22 iden
 | 2026-12-21 | Independently audited the implementation against the plan. Reran 33 substantive tests, strict Clippy, formatting, Compose configuration validation and the cached RustSec audit successfully. Reproduced three conformity gaps with disposable tests and confirmed the existing local image is ARM64. Recorded further storage, progress and release-verification gaps in the conformity report and reopened affected checklist items. Application source was left unchanged for this review. |
 | 2026-12-22 | Reviewed and pruned the conformity findings. Archive hard-link rejection already protects the untrusted input path. Further link-count checks in private staging are optional hardening. Stage status and per-item outcomes satisfy first-release processing visibility. Additional storage and extraction stress scenarios are follow-up coverage. Retained the identification and storage scheduling issues, the automatic storage-wait recovery check, and final ARM64 verification. Reran the archive link-rejection, reservation and interrupted-publication recovery, and reserve-floor tests successfully. |
 | 2026-12-22 | Corrected nested sample and extras identification, local and confirmed metadata fallback with ambiguity checks, and priority handling for downloaded jobs competing for storage. Recomputed processing demand after identification and on restart, retained admissible demands while waiting for capacity, and tested automatic storage-wait recovery. All 37 substantive tests, strict Clippy, formatting and Compose validation passed. Refreshed the RustSec audit of 256 locked dependencies with zero known vulnerabilities and the existing parser-related `chrono` maintenance warning. Rebuilt and smoke-tested the final ARM64 image with fake credentials and isolated temporary volumes; the Debian package inventory matches the previously reviewed runtime. All local milestone items are complete. |
+| 2026-12-22 | Investigated the user's reported SQLite crash/restart loop on the Raspberry Pi at `7840833`. Reproduced the exact fatal lock error locally, serialized database operations and added recovery for temporary database contention. Verified that an active mock transfer survives a 12-second competing write lock and still imports in one attempt. All 38 substantive tests, formatting and strict Clippy passed. Dependency versions are unchanged. Rebuilding the corrected image and confirming reliability on the Raspberry Pi remain pending. |
