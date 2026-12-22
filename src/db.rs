@@ -75,6 +75,7 @@ pub(crate) async fn retry_busy<T, F: Future<Output = Result<T, DbError>>>(
 #[derive(Clone, Debug)]
 pub struct Database {
     pool: SqlitePool,
+    read_pool: SqlitePool,
     _lock: Arc<fs::File>,
 }
 
@@ -300,21 +301,25 @@ impl Database {
             .filename(path)
             .foreign_keys(true)
             .pragma("trusted_schema", "OFF")
-            .journal_mode(SqliteJournalMode::Wal)
             .busy_timeout(Duration::from_secs(5))
             .disable_statement_logging();
-        let pool = SqlitePoolOptions::new()
-            // SQLite has one writer. Downfin owns this database exclusively and
-            // only holds connections for short queries and transactions.
+        // Keep one persistent connection per pool and serialize all writes.
+        let pool_options = SqlitePoolOptions::new()
             .max_connections(1)
             .idle_timeout(None)
             .max_lifetime(None)
-            .test_before_acquire(false)
-            .connect_with(options)
+            .test_before_acquire(false);
+        let pool = pool_options
+            .clone()
+            .connect_with(options.clone().journal_mode(SqliteJournalMode::Wal))
             .await?;
         sqlx::migrate!("./migrations").run(&pool).await?;
+        // WAL readers can use the committed snapshot while a writer waits for disk I/O.
+        // Open the reader after migrations and inherit the existing WAL journal mode.
+        let read_pool = pool_options.connect_with(options.read_only(true)).await?;
         let database = Self {
             pool,
+            read_pool,
             _lock: Arc::new(lock),
         };
         database.purge_sessions().await?;
@@ -366,13 +371,13 @@ impl Database {
             "SELECT * FROM jobs WHERE state NOT IN ('completed', 'failed', 'cancelled')
              ORDER BY created_at, rowid"
         };
-        Ok(sqlx::query_as(query).fetch_all(&self.pool).await?)
+        Ok(sqlx::query_as(query).fetch_all(&self.read_pool).await?)
     }
 
     pub async fn job(&self, id: Uuid) -> Result<Option<Job>, DbError> {
         Ok(sqlx::query_as("SELECT * FROM jobs WHERE id = ?")
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&self.read_pool)
             .await?)
     }
 
@@ -380,7 +385,7 @@ impl Database {
         Ok(
             sqlx::query_as("SELECT * FROM media_items WHERE job_id = ? ORDER BY rowid")
                 .bind(job_id)
-                .fetch_all(&self.pool)
+                .fetch_all(&self.read_pool)
                 .await?,
         )
     }
@@ -390,7 +395,7 @@ impl Database {
             sqlx::query_as("SELECT * FROM media_items WHERE job_id = ? AND id = ?")
                 .bind(job_id)
                 .bind(item_id)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&self.read_pool)
                 .await?,
         )
     }
@@ -538,7 +543,7 @@ impl Database {
         .bind(identify::kind_name(kind))
         .bind(identify::normalize_title(title))
         .bind(i64::from(year.unwrap_or_default()))
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.read_pool)
         .await?;
         Ok(identity.as_deref().map(serde_json::from_str).transpose()?)
     }
@@ -609,7 +614,7 @@ impl Database {
     pub async fn publications(&self) -> Result<Vec<MediaItem>, DbError> {
         Ok(
             sqlx::query_as("SELECT * FROM media_items WHERE publication IS NOT NULL")
-                .fetch_all(&self.pool)
+                .fetch_all(&self.read_pool)
                 .await?,
         )
     }
@@ -667,6 +672,18 @@ impl Database {
     }
 
     pub async fn claim(&self, step: Step) -> Result<Option<Job>, DbError> {
+        // An idle poll must not compete for SQLite's write lock. The UPDATE
+        // still checks eligibility atomically if another caller claims first.
+        let eligible: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM jobs WHERE step = ?
+             AND state IN ('queued', 'waiting_for_space') AND available_at <= unixepoch())",
+        )
+        .bind(step)
+        .fetch_one(&self.read_pool)
+        .await?;
+        if !eligible {
+            return Ok(None);
+        }
         Ok(sqlx::query_as(
             "UPDATE jobs SET state = ?, updated_at = unixepoch(), detail = NULL
              WHERE id = (SELECT id FROM jobs
@@ -720,20 +737,6 @@ impl Database {
         .execute(&self.pool)
         .await?;
         Ok(())
-    }
-
-    pub async fn progress(&self, id: Uuid, bytes: u64) -> Result<(), DbError> {
-        retry_busy("saving download progress", || async {
-            sqlx::query(
-                "UPDATE jobs SET downloaded_bytes = ?, updated_at = unixepoch() WHERE id = ?",
-            )
-            .bind(size(bytes)?)
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-            Ok(())
-        })
-        .await
     }
 
     pub async fn attempt(&self, id: Uuid) -> Result<i64, DbError> {
@@ -862,7 +865,7 @@ impl Database {
                 "SELECT cancel_requested OR state = 'cancelled' FROM jobs WHERE id = ?",
             )
             .bind(id)
-            .fetch_one(&self.pool)
+            .fetch_one(&self.read_pool)
             .await?)
         })
         .await
@@ -921,7 +924,7 @@ impl Database {
         Ok(
             sqlx::query_as("SELECT * FROM sessions WHERE id = ? AND expires_at > unixepoch()")
                 .bind(id)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&self.read_pool)
                 .await?,
         )
     }
@@ -964,7 +967,7 @@ impl Database {
              ORDER BY updated_at DESC, id LIMIT 50 OFFSET ?",
         )
         .bind(i64::from(page).saturating_mul(50))
-        .fetch_all(&self.pool)
+        .fetch_all(&self.read_pool)
         .await?)
     }
 }

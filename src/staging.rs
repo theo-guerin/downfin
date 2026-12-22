@@ -1,7 +1,6 @@
 use std::{
     io,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
 };
 
 use tokio::{
@@ -10,10 +9,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::{
-    db::{Database, DbError},
-    storage::{Storage, StorageError, Volume},
-};
+use crate::storage::{Storage, StorageError, Volume};
 
 pub const SOURCE: &str = "source.ready";
 pub const PARTIAL_SOURCE: &str = "source.partial";
@@ -26,8 +22,6 @@ pub enum StageError {
     Io(#[from] io::Error),
     #[error(transparent)]
     Storage(#[from] StorageError),
-    #[error(transparent)]
-    Database(#[from] DbError),
     #[error("staged file length differs from the expected {0} bytes")]
     Size(u64),
     #[error("extracted entry checksum differs from the archive listing")]
@@ -106,7 +100,6 @@ pub struct WriteTarget<'a> {
     pub size: u64,
     pub expected_crc32: Option<u32>,
     pub storage: &'a Storage,
-    pub progress: Option<&'a Database>,
 }
 
 impl WriteTarget<'_> {
@@ -130,7 +123,6 @@ impl WriteTarget<'_> {
         let mut buffer = vec![0; BUFFER_SIZE];
         let mut digest = self.expected_crc32.map(|_| CRC32.digest());
         let mut written = 0u64;
-        let mut last_update = Instant::now();
         loop {
             let count = reader.read(&mut buffer).await?;
             if count == 0 {
@@ -152,12 +144,6 @@ impl WriteTarget<'_> {
             // Tokio's file may buffer pending writes. Flush before adjusting the reservation.
             file.flush().await?;
             self.storage.written(self.job, self.volume, count)?;
-            if let Some(db) = self.progress
-                && last_update.elapsed() >= Duration::from_secs(1)
-            {
-                db.progress(self.job, written).await?;
-                last_update = Instant::now();
-            }
         }
         if written != self.size {
             return Err(StageError::Size(self.size));
@@ -168,9 +154,6 @@ impl WriteTarget<'_> {
             return Err(StageError::Checksum);
         }
         file.sync_all().await?;
-        if let Some(db) = self.progress {
-            db.progress(self.job, written).await?;
-        }
         Ok(())
     }
 }

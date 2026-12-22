@@ -534,12 +534,12 @@ struct Progress {
 }
 
 impl Progress {
-    fn for_job(job: &Job) -> Option<Self> {
+    fn for_job(job: &Job, staged_bytes: u64) -> Option<Self> {
         if job.state != JobState::Downloading {
             return None;
         }
         let total = u64::try_from(job.download_size?).ok()?;
-        let downloaded = u64::try_from(job.downloaded_bytes).ok()?;
+        let downloaded = staged_bytes.min(total);
         let seconds = u64::try_from(auth::now().saturating_sub(job.download_started_at?)).ok()?;
         let rate = downloaded.checked_div(seconds).filter(|rate| *rate > 0);
         Some(Self {
@@ -564,9 +564,10 @@ async fn job_views(state: &AppState, jobs: Vec<Job>) -> Result<Vec<JobView>, Web
 }
 
 async fn job_view(state: &AppState, job: &Job, items: &[MediaItem]) -> Result<JobView, WebError> {
-    let (downloads, media) = state.jobs.staged_sizes(job.id).await.map_or_else(
-        |_| ("Unavailable".to_owned(), "Unavailable".to_owned()),
-        |sizes| (size_text(sizes.0), size_text(sizes.1)),
+    let staged = state.jobs.staged_sizes(job.id).await.ok();
+    let (downloads, media) = staged.map_or_else(
+        || ("Unavailable".to_owned(), "Unavailable".to_owned()),
+        |(downloads, media)| (size_text(downloads), size_text(media)),
     );
     let imported = items
         .iter()
@@ -608,7 +609,7 @@ async fn job_view(state: &AppState, job: &Job, items: &[MediaItem]) -> Result<Jo
         badge,
         detail: job.detail.clone(),
         elapsed: duration_text(end.saturating_sub(job.created_at).unsigned_abs()),
-        progress: Progress::for_job(job),
+        progress: staged.and_then(|(downloads, _)| Progress::for_job(job, downloads)),
         staged_download: downloads,
         staged_media: media,
         items: items.len(),

@@ -287,9 +287,7 @@ impl Jobs {
         let (step, state, delay) = match &error {
             JobError::Cancelled => (job.step, JobState::Cancelled, Duration::ZERO),
             JobError::MissingSource => (Step::Download, JobState::Failed, Duration::ZERO),
-            JobError::Database(error) | JobError::Stage(StageError::Database(error))
-                if error.is_busy() =>
-            {
+            JobError::Database(error) if error.is_busy() => {
                 (job.step, JobState::Queued, Duration::from_secs(1))
             }
             JobError::Storage(StorageError::Waiting { .. })
@@ -474,7 +472,6 @@ impl Jobs {
             size: info.size,
             expected_crc32: None,
             storage: &self.0.storage,
-            progress: Some(&self.0.db),
         };
         self.cancellable(job.id, async {
             tokio::try_join!(
@@ -955,7 +952,6 @@ impl Jobs {
                             size: entry.size(),
                             expected_crc32: if verify_crc { entry.crc32() } else { None },
                             storage: &self.0.storage,
-                            progress: None,
                         };
                         target.write_from((&mut reader).take(entry.size())).await?;
                     }
@@ -1122,7 +1118,6 @@ impl Jobs {
             size: bytes(item.size)?,
             expected_crc32: None,
             storage: &self.0.storage,
-            progress: None,
         };
         self.cancellable(item.job_id, async {
             target.write_into(fs::File::from_std(file), reader).await?;

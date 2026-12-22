@@ -534,14 +534,11 @@ async fn seed_interrupted(
         db.info(job.id, &file.name, size, size).await?;
         db.downloading(job.id).await?;
         let folder = staging::ensure_job_dir(&paths.downloads, job.id).await?;
-        let staged = if *complete {
+        if *complete {
             fs::write(folder.join(staging::SOURCE), &file.content)?;
-            size
         } else {
             fs::write(folder.join(staging::PARTIAL_SOURCE), b"bad")?;
-            3
-        };
-        db.progress(job.id, staged).await?;
+        }
     }
     Ok(())
 }
@@ -1209,7 +1206,6 @@ async fn database_claims_jobs_once_and_recovers_interrupted_steps() -> Result<()
     let job = a.or(b).ok_or("missing job")?;
     db.info(job.id, "Demo.Movie.mkv", 10, 10).await?;
     db.downloading(job.id).await?;
-    db.progress(job.id, 4).await?;
     drop(db);
     let db = Database::open(temp.path()).await?;
     db.recover_jobs().await?;
@@ -1220,6 +1216,17 @@ async fn database_claims_jobs_once_and_recovers_interrupted_steps() -> Result<()
     assert_eq!(recovered.id, job.id);
     assert_eq!(recovered.download_size, Some(10));
     assert_eq!(recovered.state, JobState::Resolving);
+
+    let options = SqliteConnectOptions::new().filename(temp.path().join("downfin.sqlite3"));
+    let mut connection = SqliteConnection::connect_with(&options).await?;
+    let transaction = connection.begin_with("BEGIN IMMEDIATE").await?;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), db.claim(Step::Import))
+            .await??
+            .is_none(),
+        "an idle stage should not wait for SQLite's write lock"
+    );
+    transaction.rollback().await?;
     Ok(())
 }
 
@@ -1375,16 +1382,28 @@ async fn temporary_database_lock_does_not_restart_an_active_download() -> Result
         !app.worker.is_finished(),
         "scheduler exited while SQLite was busy"
     );
-    let unauthenticated = app.browser()?;
+    let response = tokio::time::timeout(Duration::from_secs(2), browser.get("live")).await??;
+    assert_eq!(response.status(), StatusCode::OK);
+    // The transfer reached disk even though the database could not commit the
+    // completion state. The signed-in dashboard must still report its progress.
+    assert!(response.text().await?.contains("value=\"100\" max=\"100\""));
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(2), unauthenticated.get("login"))
-            .await??
-            .status(),
-        StatusCode::OK
+        app.state
+            .db
+            .jobs(false)
+            .await?
+            .first()
+            .ok_or("missing active job")?
+            .downloaded_bytes,
+        0
     );
     transaction.rollback().await?;
 
-    app.wait("locked123", JobState::Completed).await?;
+    let job = app.wait("locked123", JobState::Completed).await?;
+    assert_eq!(
+        job.downloaded_bytes,
+        job.download_size.ok_or("missing download size")?
+    );
     assert_eq!(app.provider.transfers("locked123").await, 1);
     assert_eq!(browser.get("").await?.status(), StatusCode::OK);
     Ok(())
