@@ -267,6 +267,30 @@ pub async fn search(
     titles: &[&str],
     year: Option<u16>,
 ) -> Result<Vec<Candidate>, IdentifyError> {
+    let candidates = search_library(jellyfin, kind, titles).await?;
+    search_with_remote(jellyfin, kind, titles, year, candidates)
+        .await
+        .map(|(candidates, _)| candidates)
+}
+
+pub async fn search_identification(
+    jellyfin: &JellyfinClient,
+    parsed: &ParsedMedia,
+    titles: &[&str],
+    remembered: bool,
+) -> Result<(Vec<Candidate>, Option<String>), IdentifyError> {
+    let candidates = search_library(jellyfin, parsed.kind, titles).await?;
+    if remembered || (parsed.year.is_some() && automatic(parsed, &candidates).is_some()) {
+        return Ok((candidates, None));
+    }
+    search_with_remote(jellyfin, parsed.kind, titles, parsed.year, candidates).await
+}
+
+async fn search_library(
+    jellyfin: &JellyfinClient,
+    kind: MediaKind,
+    titles: &[&str],
+) -> Result<Vec<Candidate>, IdentifyError> {
     let mut candidates = Vec::new();
     for title in titles.iter().filter(|title| !title.trim().is_empty()) {
         // Fetch all of the first five pages. A larger result is too broad for
@@ -294,9 +318,30 @@ pub async fn search(
                 return Err(IdentifyError::TooManyMatches);
             }
         }
-        for item in jellyfin
-            .search_remote(kind, title, year)
-            .await?
+        if candidates.len() > 100 {
+            return Err(IdentifyError::TooManyMatches);
+        }
+    }
+    Ok(candidates)
+}
+
+async fn search_with_remote(
+    jellyfin: &JellyfinClient,
+    kind: MediaKind,
+    titles: &[&str],
+    year: Option<u16>,
+    mut candidates: Vec<Candidate>,
+) -> Result<(Vec<Candidate>, Option<String>), IdentifyError> {
+    for title in titles.iter().filter(|title| !title.trim().is_empty()) {
+        let remote = match jellyfin.search_remote(kind, title, year).await {
+            Ok(remote) => remote,
+            Err(error) if !candidates.is_empty() => {
+                tracing::warn!(%error, "remote metadata unavailable; retaining available results");
+                return Ok((candidates, Some(error.to_string())));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        for item in remote
             .into_iter()
             .filter_map(|item| Candidate::from_remote(kind, item))
         {
@@ -306,7 +351,7 @@ pub async fn search(
             return Err(IdentifyError::TooManyMatches);
         }
     }
-    Ok(candidates)
+    Ok((candidates, None))
 }
 
 fn add_candidate(candidates: &mut Vec<Candidate>, item: Candidate) {

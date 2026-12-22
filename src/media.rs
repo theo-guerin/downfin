@@ -65,6 +65,22 @@ pub fn video_extension(path: &str) -> Option<&str> {
         .then_some(extension)
 }
 
+pub fn extra_hint(path: &str) -> bool {
+    path.split(|c: char| !c.is_alphanumeric()).any(|word| {
+        [
+            "sample",
+            "samples",
+            "trailer",
+            "trailers",
+            "featurette",
+            "featurettes",
+            "extras",
+        ]
+        .iter()
+        .any(|extra| word.eq_ignore_ascii_case(extra))
+    })
+}
+
 pub fn parse_filename(filename: &str) -> Result<ParsedMedia, FilenameError> {
     if filename.len() > 255
         || filename.contains(['/', '\\'])
@@ -166,11 +182,7 @@ fn review_reason(
     }
     if parsed.extras().unwrap_or_default()
         || parsed.complete().unwrap_or_default()
-        || stem.split(|c: char| !c.is_alphanumeric()).any(|word| {
-            ["sample", "trailer", "featurette", "extras"]
-                .iter()
-                .any(|extra| word.eq_ignore_ascii_case(extra))
-        })
+        || extra_hint(stem)
     {
         return Some(ReviewReason::ExtraOrCollection);
     }

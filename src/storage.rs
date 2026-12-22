@@ -35,11 +35,17 @@ struct Location {
 
 type Amounts = BTreeMap<u64, u64>;
 
+#[derive(Debug, Default)]
+struct Commitments {
+    reservations: HashMap<Uuid, Amounts>,
+    processing: HashMap<Uuid, Amounts>,
+}
+
 #[derive(Debug)]
 pub struct Storage {
     volumes: BTreeMap<Volume, Location>,
     disks: BTreeMap<u64, Disk>,
-    reservations: Mutex<HashMap<Uuid, Amounts>>,
+    commitments: Mutex<Commitments>,
 }
 
 #[derive(Debug, Error)]
@@ -127,31 +133,63 @@ impl Storage {
         Ok(Self {
             volumes,
             disks,
-            reservations: Mutex::new(HashMap::new()),
+            commitments: Mutex::new(Commitments::default()),
         })
     }
 
     /// Atomically replace one job's remaining write commitments for all filesystems.
     pub fn reserve(&self, job: Uuid, requirements: &[(Volume, u64)]) -> Result<(), StorageError> {
+        self.reserve_inner(job, requirements, false)
+    }
+
+    /// Give already downloaded work first access to capacity as it becomes free.
+    pub fn reserve_processing(
+        &self,
+        job: Uuid,
+        requirements: &[(Volume, u64)],
+    ) -> Result<(), StorageError> {
+        self.reserve_inner(job, requirements, true)
+    }
+
+    fn reserve_inner(
+        &self,
+        job: Uuid,
+        requirements: &[(Volume, u64)],
+        processing: bool,
+    ) -> Result<(), StorageError> {
         let mut amounts = Amounts::new();
         for (volume, bytes) in requirements {
             let device = self.device(*volume)?;
             let amount = amounts.entry(device).or_default();
             *amount = amount.checked_add(*bytes).ok_or(StorageError::Overflow)?;
         }
-        let mut reservations = self
-            .reservations
+        let mut commitments = self
+            .commitments
             .lock()
             .map_err(|_| StorageError::Poisoned)?;
+        let priority = if processing {
+            Amounts::new()
+        } else {
+            self.processing_priority(&commitments, job)?
+        };
         for (device, required) in &amounts {
             if *required == 0 {
                 continue;
             }
             let disk = self.disk(*device)?;
             let (_, free) = capacity(&disk.path)?;
-            let other = reserved(&reservations, *device, Some(job));
-            let available = free.saturating_sub(disk.floor).saturating_sub(other);
+            let other = reserved(&commitments.reservations, *device, Some(job));
+            let available = free
+                .saturating_sub(disk.floor)
+                .saturating_sub(other)
+                .saturating_sub(priority.get(device).copied().unwrap_or_default());
             if *required > available {
+                if processing {
+                    // Replace a stale estimate with the actual outstanding demand.
+                    // It is not a write reservation until it can be granted in full.
+                    commitments.reservations.remove(&job);
+                    commitments.processing.insert(job, amounts.clone());
+                }
                 return Err(StorageError::Waiting {
                     disk: disk.label.clone(),
                     required: *required,
@@ -159,19 +197,52 @@ impl Storage {
                 });
             }
         }
-        reservations.insert(job, amounts);
-        drop(reservations);
+        commitments.processing.remove(&job);
+        commitments.reservations.insert(job, amounts);
+        drop(commitments);
         Ok(())
+    }
+
+    fn processing_priority(
+        &self,
+        commitments: &Commitments,
+        job: Uuid,
+    ) -> Result<Amounts, StorageError> {
+        let mut priority = Amounts::new();
+        for (owner, requirements) in &commitments.processing {
+            if *owner == job {
+                continue;
+            }
+            // Jobs too large for the current physical free space cannot make
+            // progress even without competing reservations. Let eligible jobs run.
+            let mut feasible = true;
+            for (device, required) in requirements {
+                let disk = self.disk(*device)?;
+                let (_, free) = capacity(&disk.path)?;
+                if *required > free.saturating_sub(disk.floor) {
+                    feasible = false;
+                    break;
+                }
+            }
+            if feasible {
+                for (device, required) in requirements {
+                    let amount = priority.entry(*device).or_default();
+                    *amount = amount.saturating_add(*required);
+                }
+            }
+        }
+        Ok(priority)
     }
 
     /// Called before each bounded write. Check current availability in addition to
     /// the preflight reservation, since other processes may use the filesystem.
     pub fn check_write(&self, job: Uuid, volume: Volume, bytes: u64) -> Result<(), StorageError> {
         let device = self.device(volume)?;
-        let reservations = self
-            .reservations
+        let commitments = self
+            .commitments
             .lock()
             .map_err(|_| StorageError::Poisoned)?;
+        let reservations = &commitments.reservations;
         let remaining = reservations
             .get(&job)
             .and_then(|amounts| amounts.get(&device))
@@ -186,8 +257,8 @@ impl Storage {
         // Other workers may have written bytes that have not yet been deducted
         // from their reservation. Only the imminent chunk needs to fit alongside
         // the other jobs' remaining commitments.
-        let other = reserved(&reservations, device, Some(job));
-        drop(reservations);
+        let other = reserved(reservations, device, Some(job));
+        drop(commitments);
         let available = available.saturating_sub(other);
         if bytes > available {
             return Err(StorageError::Waiting {
@@ -203,10 +274,11 @@ impl Storage {
     /// free-space measurements and remaining reservations do not double count.
     pub fn written(&self, job: Uuid, volume: Volume, bytes: u64) -> Result<(), StorageError> {
         let device = self.device(volume)?;
-        let mut reservations = self
-            .reservations
+        let mut commitments = self
+            .commitments
             .lock()
             .map_err(|_| StorageError::Poisoned)?;
+        let reservations = &mut commitments.reservations;
         let remaining = reservations
             .get_mut(&job)
             .and_then(|amounts| amounts.get_mut(&device))
@@ -214,15 +286,30 @@ impl Storage {
         *remaining = remaining
             .checked_sub(bytes)
             .ok_or(StorageError::UnreservedWrite)?;
-        drop(reservations);
+        drop(commitments);
         Ok(())
     }
 
     pub fn release(&self, job: Uuid) -> Result<(), StorageError> {
-        self.reservations
+        let mut commitments = self
+            .commitments
             .lock()
-            .map_err(|_| StorageError::Poisoned)?
-            .remove(&job);
+            .map_err(|_| StorageError::Poisoned)?;
+        commitments.reservations.remove(&job);
+        commitments.processing.remove(&job);
+        drop(commitments);
+        Ok(())
+    }
+
+    pub fn defer_processing(&self, job: Uuid) -> Result<(), StorageError> {
+        let mut commitments = self
+            .commitments
+            .lock()
+            .map_err(|_| StorageError::Poisoned)?;
+        if let Some(amounts) = commitments.reservations.remove(&job) {
+            commitments.processing.insert(job, amounts);
+        }
+        drop(commitments);
         Ok(())
     }
 
@@ -241,18 +328,20 @@ impl Storage {
     }
 
     pub fn snapshot(&self) -> Result<Vec<StorageStatus>, StorageError> {
-        let reservations = self
-            .reservations
+        let commitments = self
+            .commitments
             .lock()
             .map_err(|_| StorageError::Poisoned)?;
-        self.disks
+        let reservations = &commitments.reservations;
+        let result = self
+            .disks
             .iter()
             .map(|(device, disk)| {
                 if std::fs::metadata(&disk.path)?.dev() != *device {
                     return Err(StorageError::FilesystemChanged);
                 }
                 let (total, free) = capacity(&disk.path)?;
-                let reserved = reserved(&reservations, *device, None);
+                let reserved = reserved(reservations, *device, None);
                 Ok(StorageStatus {
                     label: disk.label.clone(),
                     total,
@@ -262,7 +351,9 @@ impl Storage {
                     usable: free.saturating_sub(disk.floor).saturating_sub(reserved),
                 })
             })
-            .collect()
+            .collect();
+        drop(commitments);
+        result
     }
 
     fn device(&self, volume: Volume) -> Result<u64, StorageError> {

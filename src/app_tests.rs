@@ -19,7 +19,7 @@ use std::{
 use axum::{
     Json, Router,
     body::{Body, Bytes},
-    extract::{Path as RoutePath, State},
+    extract::{Path as RoutePath, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response as AxumResponse},
     routing::{get, post},
@@ -238,6 +238,8 @@ struct Jellyfin {
     revoked: Arc<AtomicBool>,
     notifications: Arc<Mutex<Vec<String>>>,
     fail_notifications: Arc<AtomicUsize>,
+    fail_remote: Arc<AtomicBool>,
+    library: Arc<Mutex<HashMap<String, Value>>>,
 }
 
 impl Jellyfin {
@@ -250,10 +252,7 @@ impl Jellyfin {
                     "/Sessions/Logout",
                     post(|| async { StatusCode::NO_CONTENT }),
                 )
-                .route(
-                    "/Items",
-                    get(|| async { Json(json!({"Items":[],"TotalRecordCount":0})) }),
-                )
+                .route("/Items", get(library_search))
                 .route("/Items/RemoteSearch/{kind}", post(remote_search))
                 .route("/Library/Media/Updated", post(notify))
                 .with_state(self.clone()),
@@ -306,7 +305,28 @@ async fn current_administrator(
     }
 }
 
-async fn remote_search(RoutePath(kind): RoutePath<String>, Json(body): Json<Value>) -> Json<Value> {
+async fn library_search(
+    State(jellyfin): State<Jellyfin>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let library = jellyfin.library.lock().await;
+    Json(
+        query
+            .get("SearchTerm")
+            .and_then(|title| library.get(title))
+            .cloned()
+            .unwrap_or_else(|| json!({"Items":[],"TotalRecordCount":0})),
+    )
+}
+
+async fn remote_search(
+    State(jellyfin): State<Jellyfin>,
+    RoutePath(kind): RoutePath<String>,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    if jellyfin.fail_remote.load(Ordering::SeqCst) {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})));
+    }
     let title = body
         .get("SearchInfo")
         .and_then(|search| search.get("Name"))
@@ -317,17 +337,23 @@ async fn remote_search(RoutePath(kind): RoutePath<String>, Json(body): Json<Valu
         .and_then(|search| search.get("Year"))
         .and_then(Value::as_u64);
     if title.eq_ignore_ascii_case("video") || title.is_empty() {
-        return Json(json!([]));
+        return (StatusCode::OK, Json(json!([])));
     }
     if title.eq_ignore_ascii_case("Dune") && year.is_none() {
-        return Json(
-            json!([{"Name":"Dune","ProductionYear":1984,"ProviderIds":{"Tmdb":"1"}},
+        return (
+            StatusCode::OK,
+            Json(
+                json!([{"Name":"Dune","ProductionYear":1984,"ProviderIds":{"Tmdb":"1"}},
                           {"Name":"Dune","ProductionYear":2021,"ProviderIds":{"Tmdb":"2"}}]),
+            ),
         );
     }
     let year = year.unwrap_or(if kind == "Series" { 2018 } else { 2021 });
-    Json(
-        json!([{"Name":title, "ProductionYear":year,"ProviderIds":{"Tmdb":format!("{kind}-{title}-{year}")}}]),
+    (
+        StatusCode::OK,
+        Json(
+            json!([{"Name":title, "ProductionYear":year,"ProviderIds":{"Tmdb":format!("{kind}-{title}-{year}")}}]),
+        ),
     )
 }
 
@@ -821,6 +847,227 @@ async fn storage_wait_releases_download_slot_and_cancellation_discards_only_stag
     Ok(())
 }
 
+fn zip_fixture(root: &Path, entries: &[&str]) -> Result<MockFile, Box<dyn Error>> {
+    let archive = root.join("movie.zip");
+    let executable = std::env::var_os("SEVEN_ZIP").unwrap_or_else(|| "7zz".into());
+    let output = std::process::Command::new(executable)
+        .current_dir(root)
+        .args(["a", "-tzip"])
+        .arg(&archive)
+        .args(entries)
+        .output()?;
+    assert!(output.status.success());
+    Ok(MockFile::new("Movie.zip", &fs::read(archive)?))
+}
+
+#[tokio::test]
+#[ignore = "requires official 7zz (SEVEN_ZIP or PATH)"]
+async fn nested_sample_requires_review_while_movie_imports() -> Result<(), Box<dyn Error>> {
+    let fixture = tempfile::tempdir()?;
+    let movie = "Example.2021.mkv";
+    fs::create_dir_all(fixture.path().join("Bonus/Samples"))?;
+    fs::write(fixture.path().join(movie), b"full movie")?;
+    let sample = "Bonus/Samples/Example.2021.mkv";
+    fs::write(fixture.path().join(sample), b"sample clip")?;
+    let app = TestApp::start(HashMap::from([(
+        "sample123".to_owned(),
+        zip_fixture(fixture.path(), &[sample, movie])?,
+    )]))
+    .await?;
+    let mut browser = app.browser()?;
+    browser.login("admin").await?;
+    browser.submit("https://1fichier.com/?sample123").await?;
+    let job = app.wait("sample123", JobState::NeedsReview).await?;
+    let items = app.state.db.items(job.id).await?;
+    let extra = items
+        .iter()
+        .find(|item| item.entry_path.as_deref() == Some(sample))
+        .ok_or("missing sample")?;
+    assert_eq!(extra.state, ItemState::NeedsReview);
+    assert!(
+        extra
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("sample"))
+    );
+    let parsed: crate::media::ParsedMedia =
+        serde_json::from_str(extra.parsed.as_deref().ok_or("missing parsed sample")?)?;
+    assert_eq!(
+        parsed.review,
+        Some(crate::media::ReviewReason::ExtraOrCollection)
+    );
+    assert!(
+        items
+            .iter()
+            .any(|item| item.entry_path.as_deref() == Some(movie)
+                && item.state == ItemState::Imported)
+    );
+    assert_eq!(
+        fs::read(
+            app.state
+                .config
+                .paths
+                .movies
+                .join("Example (2021)/Example (2021).mkv")
+        )?,
+        b"full movie"
+    );
+    assert_eq!(
+        browser
+            .form(
+                &format!("jobs/{}/items/{}/skip", job.id, extra.id),
+                browser.csrf,
+                &[]
+            )
+            .await?
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    app.wait("sample123", JobState::Completed).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_metadata_survives_remote_errors_and_ambiguity_requires_review()
+-> Result<(), Box<dyn Error>> {
+    let app = TestApp::start(HashMap::from([
+        (
+            "local123".to_owned(),
+            MockFile::new("Local.2021.mkv", b"local movie"),
+        ),
+        (
+            "ambig123".to_owned(),
+            MockFile::new("Remake.1080p.mkv", b"ambiguous movie"),
+        ),
+        (
+            "unknown123".to_owned(),
+            MockFile::new("Unknown.Title.2021.mkv", b"unknown movie"),
+        ),
+    ]))
+    .await?;
+    let directory = app.state.config.paths.movies.join("Existing Local Folder");
+    fs::create_dir(&directory)?;
+    app.jellyfin.library.lock().await.extend([
+        ("Local".to_owned(), json!({"Items":[{"Id": Uuid::new_v4(), "Name":"Local", "Type":"Movie", "ProductionYear":2021,"Path":directory}], "TotalRecordCount":1})),
+        ("Remake".to_owned(), json!({"Items":[{"Id":Uuid::new_v4(),"Name":"Remake","Type":"Movie","ProductionYear":1984},{"Id":Uuid::new_v4(),"Name":"Remake","Type":"Movie","ProductionYear":2021}],"TotalRecordCount":2})),
+    ]);
+    app.jellyfin.fail_remote.store(true, Ordering::SeqCst);
+    let mut browser = app.browser()?;
+    browser.login("admin").await?;
+    browser.submit("https://1fichier.com/?local123 https://1fichier.com/?ambig123 https://1fichier.com/?unknown123").await?;
+    app.wait("local123", JobState::Completed).await?;
+    assert_eq!(
+        fs::read(directory.join("Local (2021).mkv"))?,
+        b"local movie"
+    );
+    let ambiguous = app.wait("ambig123", JobState::NeedsReview).await?;
+    let html = browser
+        .get(&format!(
+            "jobs/{}/items/{}",
+            ambiguous.id,
+            app.state
+                .db
+                .items(ambiguous.id)
+                .await?
+                .first()
+                .ok_or("missing item")?
+                .id
+        ))
+        .await?
+        .text()
+        .await?;
+    assert!(html.contains("Remake (1984)") && html.contains("Remake (2021)"));
+    app.wait("unknown123", JobState::NeedsReview).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn yearless_local_match_still_checks_for_remote_remakes() -> Result<(), Box<dyn Error>> {
+    let app = TestApp::start(HashMap::from([(
+        "remake123".to_owned(),
+        MockFile::new("Dune.1080p.mkv", b"ambiguous movie"),
+    )]))
+    .await?;
+    app.jellyfin.library.lock().await.insert("Dune".to_owned(), json!({
+        "Items":[{"Id":Uuid::new_v4(),"Name":"Dune","Type":"Movie","ProductionYear":2021,"ProviderIds":{"Tmdb":"2"}}],"TotalRecordCount":1
+    }));
+    let mut browser = app.browser()?;
+    browser.login("admin").await?;
+    browser.submit("https://1fichier.com/?remake123").await?;
+    let job = app.wait("remake123", JobState::NeedsReview).await?;
+    let items = app.state.db.items(job.id).await?;
+    let item = items.first().ok_or("missing item")?;
+    let candidates: Vec<Candidate> =
+        serde_json::from_str(item.candidates.as_deref().ok_or("missing matches")?)?;
+    assert_eq!(candidates.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires official 7zz (SEVEN_ZIP or PATH)"]
+async fn downloaded_archive_has_priority_and_resumes_after_storage_wait()
+-> Result<(), Box<dyn Error>> {
+    const VIDEO_SIZE: u64 = 64 * 1024 * 1024;
+    let fixture = tempfile::tempdir()?;
+    let file = "Expanded.2021.mkv";
+    fs::File::create(fixture.path().join(file))?.set_len(VIDEO_SIZE)?;
+    let app = TestApp::start(HashMap::from([
+        (
+            "expanded123".to_owned(),
+            zip_fixture(fixture.path(), &[file])?,
+        ),
+        (
+            "new123".to_owned(),
+            MockFile::new("New.2021.mkv", b"new job"),
+        ),
+    ]))
+    .await?;
+    let storage = app.state.jobs.test_storage();
+    let media = storage
+        .snapshot()?
+        .into_iter()
+        .find(|disk| disk.label.contains("Media extraction"))
+        .ok_or("missing media volume")?;
+    let competing = Uuid::new_v4();
+    // Reserve capacity through the same accounting used by download workers;
+    // leave room for the compressed archive but not its extracted video.
+    storage.reserve(
+        competing,
+        &[(
+            Volume::Extraction,
+            media
+                .free
+                .checked_sub(VIDEO_SIZE / 2)
+                .ok_or("insufficient test capacity")?,
+        )],
+    )?;
+    let mut browser = app.browser()?;
+    browser.login("admin").await?;
+    browser.submit("https://1fichier.com/?expanded123").await?;
+    let job = app.wait("expanded123", JobState::WaitingForSpace).await?;
+    assert_eq!(job.step, Step::Extract);
+    assert_eq!(app.provider.transfers("expanded123").await, 1);
+    browser.submit("https://1fichier.com/?new123").await?;
+    app.wait("new123", JobState::WaitingForSpace).await?;
+    assert_eq!(app.provider.transfers("new123").await, 0);
+    storage.release(competing)?;
+    app.wait("expanded123", JobState::Completed).await?;
+    app.wait("new123", JobState::Completed).await?;
+    assert_eq!(app.provider.transfers("expanded123").await, 1);
+    assert_eq!(
+        fs::metadata(
+            app.state
+                .config
+                .paths
+                .movies
+                .join("Expanded (2021)/Expanded (2021).mkv")
+        )?
+        .len(),
+        VIDEO_SIZE
+    );
+    Ok(())
+}
+
 fn encrypted_fixture() -> Result<MockFile, Box<dyn Error>> {
     let fixture = tempfile::tempdir()?;
     let first = "Demo.Show.S01E01.1080p.mkv";
@@ -1002,6 +1249,13 @@ fn reservations_coordinate_and_publication_restores_interrupted_replacements()
     storage.release(first)?;
     storage.reserve(second, &[(Volume::Extraction, amount)])?;
     storage.release(second)?;
+    assert!(matches!(
+        storage.reserve_processing(first, &[(Volume::Extraction, u64::MAX)]),
+        Err(StorageError::Waiting { .. })
+    ));
+    storage.reserve(second, &[(Volume::Downloads, 1)])?;
+    storage.release(first)?;
+    storage.release(second)?;
     let incoming = staging::job_dir(&paths.downloads, first);
     fs::create_dir(&incoming)?;
     let incoming = incoming.join(staging::SOURCE);
@@ -1158,6 +1412,7 @@ async fn ambiguous_matches_can_be_searched_confirmed_and_remembered() -> Result<
         response.text().await?
     );
     app.wait("dune123", JobState::Completed).await?;
+    app.jellyfin.fail_remote.store(true, Ordering::SeqCst);
     browser.submit("https://1fichier.com/?dune456").await?;
     let duplicate = app.wait("dune456", JobState::NeedsReview).await?;
     let item = app

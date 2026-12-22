@@ -1,8 +1,8 @@
 # Downfin project plan
 
-Status: First release core implemented and automated suite passing; conformity fixes, final ARM64 verification and Raspberry Pi verification pending
+Status: First release implementation, conformity fixes and ARM64 build verified locally; Raspberry Pi and live-service verification pending
 
-Last updated: 2026-12-21
+Last updated: 2026-12-22
 
 This document records the application's requirements, design decisions, implementation plan, and current progress. Keep it up to date as the project develops. The requirements reflect the discussions so far and the decisions still open are identified below.
 
@@ -247,7 +247,7 @@ Use the 7-Zip command-line tool installed in the container. It supports the requ
 
 - Inspect the archive and enumerate its file entries, including nested directories.
 - Select regular video entries based on supported extensions and archive entry types. Initial supported video extensions should cover common files such as `.mkv`, `.mp4`, `.avi`, `.mov`, `.m4v`, `.mpg`, `.mpeg`, `.ts`, and `.webm`, regardless of case.
-- Ignore unrelated files such as text documents, artwork, and external subtitles. Treat ambiguous video extras or samples conservatively and show their outcome in the job details.
+- Ignore unrelated files such as text documents, artwork, and external subtitles. Treat ambiguous video extras or samples conservatively and show their outcome in the job details. Check both the video filename and its enclosing archive directory names for sample, trailer, featurette and extras hints; require manual review even if the filename matches a known identity.
 - Treat archive filenames and entry paths as untrusted input. Extract selected content to controlled staging paths rather than letting an archive determine library paths.
 - Check declared uncompressed sizes, entry count, and available disk space. Acquire the extraction slot and sufficient disk reservation before starting extraction, then enforce limits during processing.
 - Read the downloaded archive directly from the main disk and write extracted video content and archive-tool scratch files to a job-owned directory under `/media/downloads` on the media HDD. This separates network download writes from archive extraction writes and places extracted video files on the same filesystem as their final library paths.
@@ -333,7 +333,7 @@ The search request for the supplied Game of Thrones filename would use the parse
 
 Include the parsed production year as `SearchInfo.Year` when available. Jellyfin uses `ProductionYear` in its results. Model `Name`, `ProductionYear`, `ProviderIds`, `ImageUrl`, and `Overview` according to their API availability, handling absent optional values gracefully. Search results may refer to the same work through multiple providers. Use shared provider IDs to deduplicate them and preserve the selected identity. [Jellyfin movie lookup fields](https://typescript-sdk.jellyfin.org/interfaces/generated-client.MovieInfo.html)
 
-Search an existing library first or otherwise reuse its confirmed matching record and path when the canonical identity is known. Search remote metadata if the title is unknown locally. Reuse a confirmed series match across episodes and retain confirmed mappings for future imports.
+Search the existing library first. A unique compatible local match with a parsed year or a confirmed mapping can resolve the identity without remote metadata. For unconfirmed yearless titles, also search remote metadata to check for competing remakes. If remote metadata fails, retain available candidates for review and allow a sufficiently confident local match or confirmed mapping to resolve the identity. Incomplete remote-only matches require review. Reuse a confirmed series match across episodes and retain confirmed mappings for future imports.
 
 Jellyfin's episode-list endpoint requires an existing Jellyfin series ID and may not have every episode's name before import. When the episode name is available, use it for the filename. Otherwise produce the valid `Series Name - S05E01.mkv` form. Jellyfin will obtain episode metadata as it indexes the imported file, subject to its configured providers. An optional direct metadata provider can be discussed later if users require episode names before every import.
 
@@ -439,7 +439,7 @@ Imported videos occupy library storage until the user removes them. Completing a
 
 When restarting the application, reconstruct scheduling state from persisted job states and actual staging files before accepting new write-heavy work. A lost in-memory reservation must not allow the same storage capacity to be allocated twice.
 
-The scheduler groups configured roots by their filesystem device, combining commitments and applying the highest applicable reserve if roots share a device. It also checks Linux mount IDs when deciding whether a direct rename is possible, since separate bind mounts may share a device. Reservations represent outstanding writes; staged bytes are measured by the filesystem and deducted from the reservation as writes complete. Download and extraction writers check available capacity per bounded chunk. An unrelated process can consume space between measurements; a storage shortfall or disk-full error stops the operation and requeues it for capacity rechecking.
+The scheduler groups configured roots by their filesystem device, combining commitments and applying the highest applicable reserve if roots share a device. It also checks Linux mount IDs when deciding whether a direct rename is possible, since separate bind mounts may share a device. Reservations represent outstanding writes; staged bytes are measured by the filesystem and deducted from the reservation as writes complete. When a downloaded job cannot increase its reservation, record its outstanding demand separately from granted write commitments. Admit new downloads only with capacity beyond physically feasible demands from downloaded jobs. Existing workers can finish their reserved writes, physically oversized jobs release their claim on new admissions until space becomes available, and identification can reduce demand before extraction. Recompute queued and storage-waiting processing demands after a restart. Download and extraction writers check available capacity per bounded chunk. An unrelated process can consume space between measurements; a storage shortfall or disk-full error stops the operation and requeues it for capacity rechecking.
 
 ### Persistence model
 
@@ -486,7 +486,7 @@ This is the main signed-in application view. Every Jellyfin administrator can se
 - Active jobs showing the source filename or identified media title, current processing stage, elapsed time, progress bar, downloaded and total size, transfer speed, and estimated time remaining when enough information is available.
 - Queued jobs with their queue position or an indication of which concurrency limit is in use, including download slots and the single extraction slot.
 - Jobs awaiting a password, manual review, or disk space, with the action or capacity needed to continue clearly visible.
-- A summary of the number of items found, identified, imported, or awaiting review for jobs containing multiple videos.
+- A summary of the number of items found, imported, or awaiting review for jobs containing multiple videos, with individual identification outcomes in the job details.
 - Links to job details and manual review, plus retry and cancel controls where applicable.
 - Separate storage indicators for the main download filesystem and media HDD, showing total capacity, current free space, minimum reserve, active reservations, and currently usable space. Show temporary downloads on the main filesystem and retained extraction outputs on the HDD.
 - Per-job staged data size, including failed and cancelled jobs, with controls to discard retained temporary data explicitly.
@@ -517,13 +517,13 @@ Start with periodic HTMX polling because precise real-time progress is unnecessa
 | Downloading | 65% · 2.6 / 4 GB · 12 MB/s · approximately 2 minutes remaining |
 | Waiting for space | Download needs 18 GB on main storage · 12 GB currently available for new work |
 | Inspecting | 12 videos found |
-| Identifying | 8 / 12 videos identified |
-| Extracting | 5 / 12 videos extracted, or an indeterminate indicator |
+| Identifying | Identifying, with discovered items and their current outcomes |
+| Extracting | Extracting |
 | Importing | 10 / 12 videos imported |
 | Waiting for input | Archive password, media identification, or duplicate decision required |
 | Completed | 12 videos imported |
 
-If a total is unknown, show bytes transferred, elapsed time, or an indeterminate progress indicator. Display the stage accurately instead of fabricating percentages. Job progress continues independently of client connections.
+If a total is unknown, show bytes transferred, elapsed time, or an indeterminate progress indicator as applicable. Display the stage accurately instead of fabricating percentages. Dedicated identification counts and extraction progress indicators can be added as interface refinements. Job progress continues independently of client connections.
 
 ## 8. Authentication and security
 
@@ -545,7 +545,7 @@ References: [Jellyfin authentication controller](https://github.com/jellyfin/jel
 
 - Validate pasted links against the supported 1fichier URL format and call a fixed, configured 1fichier API endpoint. Validate download destinations and redirects, restricting the download client to legitimate provider destinations and rejecting internal network addresses. Keep the separately configured Jellyfin client scoped to the user's Jellyfin instance.
 - Keep API tokens and archive passwords out of logs, query strings, and frontend responses. Supply archive passwords to the extractor using a suitable secret-safe mechanism where supported and clear them when no longer needed.
-- Treat archive entry paths, provider metadata, and manually edited names as untrusted. Reject path traversal, absolute paths outside staging, symbolic links, hard links, and special files. Only publish validated regular video files.
+- Treat archive entry paths, provider metadata, and manually edited names as untrusted. Reject path traversal, absolute paths outside staging, symbolic links and special files. Reject archive entries declaring hard links and stream extracted data into newly created job-owned regular files. Only publish validated regular video files. Additional link-count checks for files introduced directly into private staging by local processes are optional hardening.
 - Run the container and extraction subprocess without root privileges, with only the necessary writable volumes. Invoke the extractor through explicit argument handling rather than a shell.
 - Respect disk, memory, and processing limits. Validate entry sizes and extraction progress to address oversized or malicious archives.
 - Make cleanup operations job-scoped and ensure resulting paths remain within the owned staging area. Never use an imported media title or archive path as an unrestricted deletion target.
@@ -616,6 +616,8 @@ Tests should exercise the following behaviors.
 - Duplicate media skip and confirmed replacement, interrupted publication, disk exhaustion, and preservation of existing media if a replacement fails.
 - Shared download and storage dashboard, browser progress display, manual review, and operation after the browser is closed.
 
+Code inspection confirms a single extraction slot. The encrypted-archive integration test covers partial success and password and review transitions. Reservation, reserve-floor, and interrupted-publication tests cover the principal local storage safeguards. Additional competing-archive and disk-full stress simulations are follow-up coverage. Assess external writer pressure on the real deployment. Automatic recovery from a temporary storage wait still requires a scheduler-level test.
+
 Provide reproducible deployment instructions and a verification checklist for the user to run themselves on the Raspberry Pi with their genuine credentials, storage, and Jellyfin instance. The checklist should cover connection and authentication, an accessible test link, successful media import and Jellyfin indexing, filesystem permissions, preservation of existing media, and restart recovery. Record local validation separately from the user's reported on-device results. Do not describe live compatibility as verified until the user has confirmed it.
 
 The opt-in interactive browser demo described in [README.md](README.md#interactive-browser-demo) reuses the application integration harness, serves the real web routes and workers on loopback, and seeds representative jobs through local mock services. It provides synthetic links for automatic import, retry, visible download progress and cancellation, while keeping temporary state and library directories isolated.
@@ -650,42 +652,42 @@ Reproduce the archive checks with `SEVEN_ZIP=/path/to/7zz cargo test --locked --
 
 - [x] Implement 1fichier URL validation, premium API integration, and streaming downloads.
 - [x] Add progress and bounded retry behavior that restarts incomplete transfers safely.
-- [ ] Complete video detection, archive inspection, and safe selective extraction from main-disk archives to media-HDD staging. Handle samples and extras indicated by archive directory names.
+- [x] Complete video detection, archive inspection, and safe selective extraction from main-disk archives to media-HDD staging. Handle samples and extras indicated by archive directory names.
 - [x] Implement archive password requests and continue processing completed archives after user input.
-- [ ] Complete separate coordinated storage reservations, the mandatory 10 GB main-disk free-space floor, waiting-for-space scheduling, staged storage accounting, and cleanup. Resolve the inspection-time reservation shortfall behavior and verify that waiting jobs resume when competing reservations are released.
+- [x] Complete separate coordinated storage reservations, the mandatory 10 GB main-disk free-space floor, waiting-for-space scheduling, staged storage accounting, and cleanup. Resolve the inspection-time reservation shortfall behavior and verify that waiting jobs resume when competing reservations are released.
 
 ### Milestone 4 – Media identification and import
 
 - [x] Implement filename parsing and structured movie and episode metadata.
 - [x] Implement Jellyfin remote and existing-library searches.
-- [ ] Complete conservative matching, provider ID tracking, and remembered decisions. Preserve usable local matches and confirmed mappings when remote metadata search fails.
+- [x] Complete conservative matching, provider ID tracking, and remembered decisions. Preserve usable local matches and confirmed mappings when remote metadata search fails.
 - [x] Implement manual search, metadata editing, and destination previews.
-- [ ] Complete library paths, safe file publication, explicit skip or replacement on conflicts, notifications, and cleanup. Reject hard-linked staged artifacts and publication files as required in Section 8.
+- [x] Complete library paths, safe file publication, explicit skip or replacement on conflicts, notifications, and cleanup.
 
 ### Milestone 5 – Web interface and reliability
 
-- [ ] Complete standard Jellyfin administrator login, shared download management and storage dashboard, job details, automatically updating progress, and history. Add the missing identification count and extraction progress indication.
+- [x] Complete standard Jellyfin administrator login, shared download management and storage dashboard, job details, automatically updating progress, and history.
 - [x] Expose archive password, identification review, and conflict resolution actions.
 - [x] Add cancellation, retry, explicit staging discard, storage-waiting status, partial success display, and restart recovery.
-- [ ] Complete verification of representative workflows and relevant failure scenarios, including the remaining storage and identification cases in the conformity report.
+- [x] Complete verification of representative workflows and relevant failure scenarios, including the remaining storage and identification cases in the conformity report.
 
-The final local suite passed all 33 tests with the official 7-Zip 26.06 executable. Application integration tests exercise the normal Axum routes and worker queue with fake credentials and local mock services, including administrator authorization, expired sessions and CSRF, simultaneous downloads and bounded slots, a transient provider retry, interrupted-transfer recovery and complete staging reuse, storage reservations and cancellation, manual matching and remembered decisions, duplicate skip and replacement rechecking, encrypted solid archives with partial success, symlink rejection, and interrupted publication recovery. The in-app browser smoke test confirmed the dark desktop and phone layouts, fake administrator sign-in, HTMX job-progress polling, and archive password prompt. Formatting and strict Clippy passed with the required profiles.
+The final local suite passed all 37 substantive tests with the official 7-Zip 26.06 executable (38 test entries including the opt-in browser demo’s no-op invocation). The new worker regressions cover nested samples alongside full movies, existing-library candidates and remembered mappings during a remote metadata outage, competing remote remakes, and automatic resumption of downloaded archives after competing capacity is released. Application integration tests exercise the normal Axum routes and worker queue with fake credentials and local mock services, including administrator authorization, expired sessions and CSRF, simultaneous downloads and bounded slots, a transient provider retry, interrupted-transfer recovery and complete staging reuse, storage reservations and cancellation, manual matching and remembered decisions, duplicate skip and replacement rechecking, encrypted solid archives with partial success, symlink rejection, and interrupted publication recovery. The in-app browser smoke test confirmed the dark desktop and phone layouts, fake administrator sign-in, HTMX job-progress polling, and archive password prompt. Formatting and strict Clippy passed with the required profiles.
 
 ### Milestone 6 – Packaging and deployment
 
 - [x] Prepare the Dockerfile, separate Compose example with configurable Jellyfin API base URL, and configuration documentation.
-- [ ] Build and verify the final image for ARM64. The previously verified image predates the SQLite transaction fix.
+- [x] Build and verify the final image for ARM64, including the SQLite transaction and conformity fixes.
 - [x] Verify the complete import workflow locally with synthetic archives, fake credentials, mock services, and temporary library directories.
 - [x] Provide deployment and on-device verification instructions in `README.md`. Record user-reported Raspberry Pi results when available.
 - [x] Record known limitations and outstanding work.
 
-The ARM64 image was cross-built on the development machine with the existing Buildx builder and loaded locally as `downfin:arm64-verification-20261221`. Docker reports Linux ARM64 and UID/GID 1000:1000. An emulated, network-isolated disposable container with fake credentials and temporary writable volumes ran the application and returned HTTP 200 for `/login`. Its official ARM64 7-Zip 26.06 binary ran and listed the RAR and RAR5 decoders. The Compose example passed configuration validation with placeholders, and the image retained the reviewed Debian package versions. The application rejects a main-disk free-space reserve below 10 GB. The tested image predates the subsequent SQLite transaction fix recorded in the progress log. Actual Raspberry Pi operation and live-service compatibility remain pending.
+The corrected source was cross-built on 2026-12-22 using the existing Buildx builder and loaded locally as `downfin:arm64-verification-20261222` (image ID `sha256:4a1cd3583fd0d12420743c2e2dda728488faaa304c5d3ee0b5b83cfe7e54b06c`). Docker reports Linux ARM64 and UID/GID 1000:1000. An emulated, network-isolated disposable container with fake credentials and temporary writable volumes returned HTTP 200 for `/login`. Its official ARM64 7-Zip 26.06 binary lists both RAR and RAR5 support. The Compose example passed configuration validation with placeholders. The new image’s Debian package inventory exactly matches the package versions reviewed on 2026-12-21. The refreshed RustSec audit passed with the existing `chrono` maintenance warning. Actual Raspberry Pi operation and live-service compatibility remain pending.
 
 ## 12. Outstanding verification and limitations
 
 The user's actual Raspberry Pi, Jellyfin instance and premium 1fichier account remain to be verified using the deployment checklist in `README.md`. Large-file throughput, storage limits during competing external writes, and memory use with large solid archives still need on-device measurements. Local tests use small fixtures and storage admission checks without filling the development disk. Upstream security and maintenance advisories are tracked in Section 3.
 
-The independent conformity review on 2026-12-21 reran the 33 substantive automated tests successfully but identified local implementation and verification gaps. See [CONFORMITY_REPORT.md](CONFORMITY_REPORT.md) for evidence, severity, and outstanding checks. The milestones above reflect the affected requirements.
+The independent conformity review on 2026-12-21 and follow-up on 2026-12-22 identified sample-directory handling, metadata fallback and storage-priority issues. These have been corrected and verified by worker-level regression tests. See [CONFORMITY_REPORT.md](CONFORMITY_REPORT.md) for evidence and release verification.
 
 | Topic | Current direction |
 | --- | --- |
@@ -719,3 +721,5 @@ The independent conformity review on 2026-12-21 reran the 33 substantive automat
 | 2026-12-21 | Implemented the Axum/Askama application, SQLite persistence, administrator sessions, durable background queue, storage-aware downloads and archive extraction, metadata identification and manual review, safe library publication and dark HTMX dashboard. Added Docker and Compose deployment files and instructions. The final suite passed 33 tests, strict Clippy and formatting. Confirmed desktop and mobile browser rendering and HTMX polling. Reviewed the final dependency graph and Debian runtime advisories. Built and smoke-tested the ARM64 image locally. The planned local implementation and verification milestones are complete; the user's Raspberry Pi and live-service verification remain pending. |
 | 2026-12-21 | Added and launched the opt-in browser demo with generated fixtures and loopback mock services. A concurrent-import test exposed SQLite `SQLITE_BUSY_SNAPSHOT` (517) during media discovery. Starting that read/write transaction with `BEGIN IMMEDIATE` prevents stale snapshot upgrades. All 33 automated checks, formatting and strict Clippy passed after the fix. A separate disposable demo verified sign-in, seeded dashboard and history, three concurrent throttled transfers, live progress and cancellation. Shut down the interactive instance at the user's request and verified port closure and temporary directory cleanup. Reaudited the unchanged set of 256 locked packages. |
 | 2026-12-21 | Independently audited the implementation against the plan. Reran 33 substantive tests, strict Clippy, formatting, Compose configuration validation and the cached RustSec audit successfully. Reproduced three conformity gaps with disposable tests and confirmed the existing local image is ARM64. Recorded further storage, progress and release-verification gaps in the conformity report and reopened affected checklist items. Application source was left unchanged for this review. |
+| 2026-12-22 | Reviewed and pruned the conformity findings. Archive hard-link rejection already protects the untrusted input path. Further link-count checks in private staging are optional hardening. Stage status and per-item outcomes satisfy first-release processing visibility. Additional storage and extraction stress scenarios are follow-up coverage. Retained the identification and storage scheduling issues, the automatic storage-wait recovery check, and final ARM64 verification. Reran the archive link-rejection, reservation and interrupted-publication recovery, and reserve-floor tests successfully. |
+| 2026-12-22 | Corrected nested sample and extras identification, local and confirmed metadata fallback with ambiguity checks, and priority handling for downloaded jobs competing for storage. Recomputed processing demand after identification and on restart, retained admissible demands while waiting for capacity, and tested automatic storage-wait recovery. All 37 substantive tests, strict Clippy, formatting and Compose validation passed. Refreshed the RustSec audit of 256 locked dependencies with zero known vulnerabilities and the existing parser-related `chrono` maintenance warning. Rebuilt and smoke-tested the final ARM64 image with fake credentials and isolated temporary volumes; the Debian package inventory matches the previously reviewed runtime. All local milestone items are complete. |

@@ -24,7 +24,7 @@ use crate::{
     fichier::{FichierError, FileInfo, FileLink},
     identify::{self, Candidate, Metadata},
     importer::{self, Conflict, ImportError, Publication, Recovery},
-    media::{MediaKind, ParsedMedia, parse_filename, video_extension},
+    media::{MediaKind, ParsedMedia, ReviewReason, extra_hint, parse_filename, video_extension},
     staging::{self, StageError, WriteTarget},
     storage::{Storage, StorageError, StorageStatus, Volume},
 };
@@ -105,6 +105,11 @@ impl Jobs {
 
     pub fn wake(&self) {
         self.0.notify.notify_one();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_storage(&self) -> &Storage {
+        &self.0.storage
     }
 
     pub fn storage(&self) -> Result<Vec<StorageStatus>, StorageError> {
@@ -308,7 +313,11 @@ impl Jobs {
             _ => (job.step, JobState::Failed, Duration::ZERO),
         };
         let _guard = self.0.actions.lock().await;
-        self.0.storage.release(job.id)?;
+        if state == JobState::WaitingForSpace && step != Step::Download {
+            self.0.storage.defer_processing(job.id)?;
+        } else {
+            self.0.storage.release(job.id)?;
+        }
         if state.terminal() {
             self.0.passwords.lock().await.remove(&job.id);
         }
@@ -316,7 +325,7 @@ impl Jobs {
             .db
             .transition(job.id, step, state, Some(detail), delay)
             .await?;
-        Ok(())
+        self.release_cancelled(job.id).await
     }
 
     async fn transition(
@@ -395,7 +404,7 @@ impl Jobs {
             if let Err(error) = self
                 .0
                 .storage
-                .reserve(job.id, &[(Volume::Extraction, bytes(job.media_bytes)?)])
+                .reserve_processing(job.id, &[(Volume::Extraction, bytes(job.media_bytes)?)])
                 && !matches!(error, StorageError::Waiting { .. })
             {
                 return Err(error.into());
@@ -518,14 +527,13 @@ impl Jobs {
         if let Err(error) = self
             .0
             .storage
-            .reserve(job.id, &[(Volume::Extraction, media_size)])
+            .reserve_processing(job.id, &[(Volume::Extraction, media_size)])
             && !matches!(error, StorageError::Waiting { .. })
         {
             return Err(error.into());
         }
         let _guard = self.0.actions.lock().await;
-        // Exact storage requirements for selected items are reserved before
-        // extraction or copying. The existing estimate protects other admission.
+        // Identification can reduce the actual demand before extraction starts.
         self.0.db.discover(job.id, &items, media_size).await?;
         self.release_cancelled(job.id).await
     }
@@ -545,46 +553,62 @@ impl Jobs {
         let mut searches = HashMap::new();
         for item in items.iter().filter(|item| item.state == ItemState::Pending) {
             self.check_cancelled(job.id).await?;
-            let parsed = match parse_filename(&item.filename) {
+            let parsed = match parse_item(item) {
                 Ok(parsed) => parsed,
                 Err(error) => {
                     self.0.db.item_review(item.id, &error.to_string()).await?;
                     continue;
                 }
             };
+            let remembered = if parsed.review.is_none() {
+                self.0
+                    .db
+                    .remembered(parsed.kind, &parsed.title, parsed.year)
+                    .await?
+            } else {
+                None
+            };
             let key = (
                 identify::kind_name(parsed.kind),
                 parsed.title.clone(),
                 parsed.alternate_titles.clone(),
                 parsed.year,
+                parsed.review.is_some(),
             );
-            let candidates = if let Some(candidates) = searches.get(&key) {
-                candidates
+            let (candidates, lookup_error) = if let Some(result) = searches.get(&key) {
+                result
             } else {
                 let titles = std::iter::once(parsed.title.as_str())
                     .chain(parsed.alternate_titles.iter().map(String::as_str))
                     .collect::<Vec<_>>();
                 let result = self
                     .cancellable(job.id, async {
-                        identify::search(&self.0.config.jellyfin, parsed.kind, &titles, parsed.year)
-                            .await
-                            .map_err(|error| JobError::Io(io::Error::other(error)))
+                        identify::search_identification(
+                            &self.0.config.jellyfin,
+                            &parsed,
+                            &titles,
+                            remembered.is_some(),
+                        )
+                        .await
+                        .map_err(|error| JobError::Io(io::Error::other(error)))
                     })
                     .await;
                 match result {
-                    Ok(candidates) => searches.entry(key).or_insert(candidates),
+                    Ok(result) => searches.entry(key).or_insert(result),
                     Err(JobError::Cancelled) => return Err(JobError::Cancelled),
-                    Err(error) => {
-                        self.0
-                            .db
-                            .identified(item.id, &parsed, &[], None, Some(&error.to_string()))
-                            .await?;
-                        continue;
-                    }
+                    Err(error) => searches
+                        .entry(key)
+                        .or_insert_with(|| (Vec::new(), Some(error.to_string()))),
                 }
             };
             let (selected, detail) = self
-                .choose_metadata(&parsed, candidates, mixed.0 && mixed.1)
+                .choose_metadata(
+                    &parsed,
+                    candidates,
+                    remembered,
+                    mixed.0 && mixed.1,
+                    lookup_error.is_some(),
+                )
                 .await?;
             self.0
                 .db
@@ -593,7 +617,11 @@ impl Jobs {
                     &parsed,
                     candidates,
                     selected.as_ref(),
-                    detail.as_deref(),
+                    if selected.is_none() && parsed.review.is_none() && !(mixed.0 && mixed.1) {
+                        lookup_error.as_deref().or(detail.as_deref())
+                    } else {
+                        detail.as_deref()
+                    },
                 )
                 .await?;
         }
@@ -615,7 +643,9 @@ impl Jobs {
         &self,
         parsed: &ParsedMedia,
         candidates: &[Candidate],
+        remembered: Option<Candidate>,
         mixed: bool,
+        lookup_failed: bool,
     ) -> Result<(Option<Metadata>, Option<String>), JobError> {
         if mixed {
             return Ok((
@@ -623,15 +653,14 @@ impl Jobs {
                 Some("Archive contains both movies and episodes".to_owned()),
             ));
         }
-        let review = "Confirm the media identity and numbering".to_owned();
+        let review = if parsed.review == Some(ReviewReason::ExtraOrCollection) {
+            "Video may be a sample, extra or collection".to_owned()
+        } else {
+            "Confirm the media identity and numbering".to_owned()
+        };
         if parsed.review.is_some() {
             return Ok((None, Some(review)));
         }
-        let remembered = self
-            .0
-            .db
-            .remembered(parsed.kind, &parsed.title, parsed.year)
-            .await?;
         let candidate = remembered
             .map(|mut remembered| {
                 if let Some(current) = candidates
@@ -642,7 +671,11 @@ impl Jobs {
                 }
                 remembered
             })
-            .or_else(|| identify::automatic(parsed, candidates).cloned());
+            .or_else(|| {
+                identify::automatic(parsed, candidates)
+                    .filter(|candidate| !lookup_failed || candidate.library_id.is_some())
+                    .cloned()
+            });
         let Some(candidate) = candidate else {
             return Ok((None, Some(review)));
         };
@@ -696,6 +729,12 @@ impl Jobs {
                 .transition(job, Step::Import, JobState::Completed, None)
                 .await;
         }
+        let requirements = self.item_requirements(&items).await?;
+        if let Err(error) = self.0.storage.reserve_processing(job, &requirements)
+            && !matches!(error, StorageError::Waiting { .. })
+        {
+            return Err(error.into());
+        }
         let mut extract = false;
         for item in items.iter().filter(|item| item.state == ItemState::Ready) {
             if item.entry_path.is_none() || self.extracted(item).await? {
@@ -745,7 +784,7 @@ impl Jobs {
             return self.schedule_ready(job.id).await;
         }
         let requirements = self.extraction_requirements(&selected)?;
-        self.0.storage.reserve(job.id, &requirements)?;
+        self.0.storage.reserve_processing(job.id, &requirements)?;
         if batch_possible(&archive, &selected) {
             match self
                 .extract_group(
@@ -772,7 +811,7 @@ impl Jobs {
                     for (item, _) in &selected {
                         staging::remove_file(&folder.join(format!("{}.partial", item.id))).await?;
                     }
-                    self.0.storage.reserve(job.id, &requirements)?;
+                    self.0.storage.reserve_processing(job.id, &requirements)?;
                 }
                 Err(error) => return Err(error),
             }
@@ -972,7 +1011,7 @@ impl Jobs {
             }
             ready.push((item, plan));
         }
-        self.0.storage.reserve(job.id, &requirements)?;
+        self.0.storage.reserve_processing(job.id, &requirements)?;
         for (item, plan) in ready {
             self.import_item(job, &item, plan).await?;
         }
@@ -1155,7 +1194,9 @@ impl Jobs {
             Step::Download => 4,
         });
         for job in jobs {
-            if job.state != JobState::Queued {
+            if job.state != JobState::Queued
+                && !(job.state == JobState::WaitingForSpace && job.step != Step::Download)
+            {
                 continue;
             }
             let requirements = match self.recovery_requirements(&job).await {
@@ -1176,7 +1217,7 @@ impl Jobs {
                     continue;
                 }
             };
-            if let Err(error) = self.0.storage.reserve(job.id, &requirements)
+            if let Err(error) = self.0.storage.reserve_processing(job.id, &requirements)
                 && !matches!(error, StorageError::Waiting { .. })
             {
                 return Err(error.into());
@@ -1198,8 +1239,12 @@ impl Jobs {
         if items.is_empty() {
             return Ok(vec![(Volume::Extraction, bytes(job.media_bytes)?)]);
         }
+        self.item_requirements(&items).await
+    }
+
+    async fn item_requirements(&self, items: &[MediaItem]) -> Result<Vec<(Volume, u64)>, JobError> {
         let mut requirements = Vec::new();
-        for item in &items {
+        for item in items {
             let size = bytes(item.size)?;
             match item.state {
                 ItemState::Pending => requirements.push((Volume::Extraction, size)),
@@ -1283,6 +1328,19 @@ const fn item_source_volume(item: &MediaItem) -> Volume {
     } else {
         Volume::Extraction
     }
+}
+
+fn parse_item(item: &MediaItem) -> Result<ParsedMedia, crate::media::FilenameError> {
+    let mut parsed = parse_filename(&item.filename)?;
+    if parsed.review.is_none()
+        && item.entry_path.as_deref().is_some_and(|path| {
+            path.rsplit_once('/')
+                .is_some_and(|(directory, _)| extra_hint(directory))
+        })
+    {
+        parsed.review = Some(ReviewReason::ExtraOrCollection);
+    }
+    Ok(parsed)
 }
 
 fn batch_possible(archive: &Archive, items: &[(&MediaItem, &ArchiveEntry)]) -> bool {
