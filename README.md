@@ -66,10 +66,30 @@ The Compose example exposes these settings. The application rejects a main-files
 | `ARCHIVE_EXPANSION_MARGIN_PERCENT` | `10` |
 | `DOWNLOAD_ATTEMPTS` | `4` |
 | `EXTRACTION_TIMEOUT_SECONDS` | `10800` (3 hours) |
+| `DOWNFIN_CPU_LIMIT` | `2.0` (CPU core equivalents) |
+| `DOWNFIN_CPU_SHARES` | `512` (lower CPU scheduling priority under contention) |
 | `DOWNFIN_MEMORY_LIMIT` | `2g` (container memory) |
+| `DOWNFIN_MEMORY_SWAP_LIMIT` | `0` (Docker's default swap allowance) |
 | `METADATA_LANGUAGE` | `en` |
 
 For running the binary outside Docker, the paths are configured directly with `DATA_DIR`, `DOWNLOADS_DIR`, `EXTRACTION_DIR`, `MOVIES_DIR` and `SERIES_DIR`. The process also accepts `LISTEN_ADDRESS` and the path to the extractor via `SEVEN_ZIP` (defaults to `7zz` on PATH).
+
+### Sharing the Raspberry Pi with other services
+
+The CPU quota caps Downfin and its archive extractor at the equivalent of two cores in total. The lower CPU share gives other services scheduling priority when they compete for CPU. Tune these limits with `docker stats` during a download and archive extraction. The memory limit also covers the extractor. If swap activity on the system disk affects other services, set `DOWNFIN_MEMORY_SWAP_LIMIT` equal to `DOWNFIN_MEMORY_LIMIT` to disable container swap. Archives with memory requirements exceeding the limit may then fail to extract. [Docker resource controls](https://docs.docker.com/engine/containers/resource_constraints/)
+
+Set `MAX_CONCURRENT_DOWNLOADS=1` if downloads contend with other services for disk or network bandwidth. CPU quotas do not impose disk throughput limits. Docker Compose supports device-specific read and write throughput caps through `blkio_config`. For example, on a host where `/dev/mmcblk0` is the staging disk, a `compose.override.yaml` could contain:
+
+```yaml
+services:
+  downfin:
+    blkio_config:
+      device_write_bps:
+        - path: /dev/mmcblk0
+          rate: "10mb"
+```
+
+Check `lsblk -o NAME,TYPE,SIZE,FSTYPE,MOUNTPOINTS` to identify the actual device and choose a rate appropriate to the disk's measured capacity. Verify enforcement on the host. Support for buffered writes depends on the cgroup and filesystem configuration. [Compose block I/O settings](https://docs.docker.com/reference/compose-file/container-spec/#blkio_config) · [Linux cgroup I/O writeback](https://docs.kernel.org/admin-guide/cgroup-v2.html#writeback)
 
 ## Local verification
 
