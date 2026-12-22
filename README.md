@@ -61,6 +61,7 @@ The Compose example exposes these settings. The application rejects a main-files
 | `DOWNFIN_DATA_DIR` / `DOWNFIN_DOWNLOADS_DIR` | `./data` / `./staging` |
 | `MEDIA_DIR` | `/mnt/media` |
 | `MAX_CONCURRENT_DOWNLOADS` | `3` |
+| `MAX_DOWNLOAD_BYTES_PER_SECOND` | `10000000` (10 MB/s shared by all downloads, `0` disables the cap) |
 | `MAIN_MIN_FREE_SPACE_BYTES` | `10000000000` (10 GB) |
 | `MEDIA_MIN_FREE_SPACE_BYTES` | `20000000000` (20 GB) |
 | `ARCHIVE_EXPANSION_MARGIN_PERCENT` | `10` |
@@ -68,7 +69,7 @@ The Compose example exposes these settings. The application rejects a main-files
 | `EXTRACTION_TIMEOUT_SECONDS` | `10800` (3 hours) |
 | `DOWNFIN_CPU_LIMIT` | `2.0` (CPU core equivalents) |
 | `DOWNFIN_CPU_SHARES` | `512` (lower CPU scheduling priority under contention) |
-| `DOWNFIN_MEMORY_LIMIT` | `2g` (container memory) |
+| `DOWNFIN_MEMORY_LIMIT` | `1g` (container memory) |
 | `DOWNFIN_MEMORY_SWAP_LIMIT` | `0` (Docker's default swap allowance) |
 | `METADATA_LANGUAGE` | `en` |
 
@@ -76,9 +77,11 @@ For running the binary outside Docker, the paths are configured directly with `D
 
 ### Sharing the Raspberry Pi with other services
 
-The CPU quota caps Downfin and its archive extractor at the equivalent of two cores in total. The lower CPU share gives other services scheduling priority when they compete for CPU. Tune these limits with `docker stats` during a download and archive extraction. The memory limit also covers the extractor. If swap activity on the system disk affects other services, set `DOWNFIN_MEMORY_SWAP_LIMIT` equal to `DOWNFIN_MEMORY_LIMIT` to disable container swap. Archives with memory requirements exceeding the limit may then fail to extract. [Docker resource controls](https://docs.docker.com/engine/containers/resource_constraints/)
+The CPU quota caps Downfin and its archive extractor at the equivalent of two cores in total. The lower CPU share gives other services scheduling priority when they compete for CPU. Tune these limits with `docker stats` during a download and archive extraction. The 1 GiB memory limit leaves room for other services on a 4 GB Raspberry Pi and also covers the extractor. Increase it if an archive needs additional memory and the other services can accommodate it. If swap activity on the system disk affects other services, set `DOWNFIN_MEMORY_SWAP_LIMIT` equal to `DOWNFIN_MEMORY_LIMIT` to disable container swap. Archives with memory requirements exceeding the limit may then fail to extract. [Docker resource controls](https://docs.docker.com/engine/containers/resource_constraints/)
 
-Set `MAX_CONCURRENT_DOWNLOADS=1` if downloads contend with other services for disk or network bandwidth. CPU quotas do not impose disk throughput limits. Docker Compose supports device-specific read and write throughput caps through `blkio_config`. For example, on a host where `/dev/mmcblk0` is the staging disk, a `compose.override.yaml` could contain:
+If Docker reports `0B / 0B` memory for all containers, check whether `memory` appears in `/sys/fs/cgroup/cgroup.controllers` on the Pi and whether `docker info` reports missing memory limit support. On recent Raspberry Pi OS kernels, the memory controller is disabled by default and can be enabled by adding `cgroup_enable=memory` to the existing single line in `/boot/firmware/cmdline.txt`, then rebooting and checking the controller again. Back up `cmdline.txt` before editing the boot configuration. [Raspberry Pi kernel maintainers' explanation](https://github.com/raspberrypi/linux/issues/6980) · [Raspberry Pi boot configuration documentation](https://www.raspberrypi.com/documentation/computers/configuration.html#access-and-edit-cmdline-txt)
+
+Downfin limits the combined staging write rate of all active downloads to 10 MB/s by default. This also paces network transfers through the bounded streaming buffer. If the Pi is still slow, reduce `MAX_DOWNLOAD_BYTES_PER_SECOND` to `5000000` (5 MB/s) or `2000000` (2 MB/s). Set `MAX_CONCURRENT_DOWNLOADS=1` to avoid simultaneous transfers competing for storage resources. Docker Compose also supports device-specific read and write throughput caps through `blkio_config`. For example, on a host where `/dev/mmcblk0` is the staging disk, a `compose.override.yaml` could contain:
 
 ```yaml
 services:

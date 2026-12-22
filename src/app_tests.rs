@@ -1356,6 +1356,46 @@ async fn concurrent_downloads_are_bounded_by_the_configured_slots() -> Result<()
 }
 
 #[tokio::test]
+async fn concurrent_downloads_share_the_download_rate_limit() -> Result<(), Box<dyn Error>> {
+    let mut files = HashMap::new();
+    for (id, name) in [("paced123", "First"), ("paced456", "Second")] {
+        let mut file = MockFile::new(&format!("{name}.2021.mkv"), &vec![7; 1024 * 1024]);
+        file.chunk_delay = Duration::from_millis(100);
+        files.insert(id.to_owned(), file);
+    }
+    let app = TestApp::start_configured(
+        files,
+        &[],
+        Limits {
+            main_min_free: 0,
+            media_min_free: 0,
+            concurrent_downloads: 2,
+            max_download_bytes_per_second: 512 * 1024,
+            ..Limits::default()
+        },
+        0,
+    )
+    .await?;
+    let mut browser = app.browser()?;
+    browser.login("admin").await?;
+    let started = std::time::Instant::now();
+    browser
+        .submit("https://1fichier.com/?paced123 https://1fichier.com/?paced456")
+        .await?;
+    for id in ["paced123", "paced456"] {
+        let job = app.wait(id, JobState::Completed).await?;
+        assert_eq!(job.downloaded_bytes, 1024 * 1024);
+        assert_eq!(app.provider.transfers(id).await, 1);
+    }
+    assert_eq!(app.provider.maximum.load(Ordering::SeqCst), 2);
+    assert!(
+        started.elapsed() >= Duration::from_secs(4),
+        "both downloads exceeded the shared rate limit"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn temporary_database_lock_does_not_restart_an_active_download() -> Result<(), Box<dyn Error>>
 {
     let mut file = MockFile::new("Locked.Movie.2021.mkv", &vec![7; 2 * 1024 * 1024]);

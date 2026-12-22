@@ -77,6 +77,7 @@ fn directory(path: &Path, private: bool) -> Result<PathBuf, ConfigError> {
 #[derive(Clone, Debug)]
 pub struct Limits {
     pub concurrent_downloads: usize,
+    pub max_download_bytes_per_second: u64,
     pub main_min_free: u64,
     pub media_min_free: u64,
     pub archive_margin_percent: u64,
@@ -88,6 +89,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             concurrent_downloads: 3,
+            max_download_bytes_per_second: 10_000_000,
             main_min_free: MAIN_FREE_FLOOR,
             media_min_free: 20_000_000_000,
             archive_margin_percent: 10,
@@ -139,6 +141,12 @@ impl Config {
                 defaults.concurrent_downloads,
                 1,
                 32,
+            )?,
+            max_download_bytes_per_second: bounded(
+                "MAX_DOWNLOAD_BYTES_PER_SECOND",
+                defaults.max_download_bytes_per_second,
+                0,
+                u64::MAX,
             )?,
             main_min_free: bounded(
                 "MAIN_MIN_FREE_SPACE_BYTES",

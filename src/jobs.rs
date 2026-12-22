@@ -27,7 +27,7 @@ use crate::{
     identify::{self, Candidate, Metadata},
     importer::{self, Conflict, ImportError, Publication, Recovery},
     media::{MediaKind, ParsedMedia, ReviewReason, extra_hint, parse_filename, video_extension},
-    staging::{self, StageError, WriteTarget},
+    staging::{self, DownloadRateLimit, StageError, WriteTarget},
     storage::{Storage, StorageError, StorageStatus, Volume},
 };
 
@@ -76,6 +76,7 @@ struct Inner {
     config: Arc<Config>,
     db: Database,
     storage: Storage,
+    download_rate_limit: Option<DownloadRateLimit>,
     notify: Notify,
     // Serializes claims and short state transitions with administrator actions.
     actions: Mutex<()>,
@@ -92,10 +93,13 @@ impl Jobs {
     pub async fn new(config: Arc<Config>, db: Database) -> Result<Self, JobError> {
         db.recover_jobs().await?;
         let storage = Storage::new(&config.paths, &config.limits)?;
+        let download_rate_limit =
+            DownloadRateLimit::new(config.limits.max_download_bytes_per_second);
         let jobs = Self(Arc::new(Inner {
             config,
             db,
             storage,
+            download_rate_limit,
             notify: Notify::new(),
             actions: Mutex::new(()),
             passwords: Mutex::new(HashMap::new()),
@@ -472,6 +476,7 @@ impl Jobs {
             size: info.size,
             expected_crc32: None,
             storage: &self.0.storage,
+            rate_limit: self.0.download_rate_limit.as_ref(),
         };
         self.cancellable(job.id, async {
             tokio::try_join!(
@@ -952,6 +957,7 @@ impl Jobs {
                             size: entry.size(),
                             expected_crc32: if verify_crc { entry.crc32() } else { None },
                             storage: &self.0.storage,
+                            rate_limit: None,
                         };
                         target.write_from((&mut reader).take(entry.size())).await?;
                     }
@@ -1118,6 +1124,7 @@ impl Jobs {
             size: bytes(item.size)?,
             expected_crc32: None,
             storage: &self.0.storage,
+            rate_limit: None,
         };
         self.cancellable(item.job_id, async {
             target.write_into(fs::File::from_std(file), reader).await?;

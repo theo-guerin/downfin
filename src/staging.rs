@@ -1,11 +1,14 @@
 use std::{
     io,
+    num::NonZeroU64,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use tokio::{
     fs,
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    sync::Mutex,
 };
 use uuid::Uuid;
 
@@ -93,6 +96,31 @@ pub async fn remove_job_dir(root: &Path, job: Uuid) -> Result<(), io::Error> {
 }
 
 #[derive(Debug)]
+pub struct DownloadRateLimit {
+    bytes_per_second: NonZeroU64,
+    turn: Mutex<()>,
+}
+
+impl DownloadRateLimit {
+    pub fn new(bytes_per_second: u64) -> Option<Self> {
+        Some(Self {
+            bytes_per_second: NonZeroU64::new(bytes_per_second)?,
+            turn: Mutex::new(()),
+        })
+    }
+
+    async fn wait(&self, bytes: u64) {
+        // All download workers wait their turn before writing a bounded chunk.
+        // Dropping a cancelled wait releases the turn immediately.
+        let _turn = self.turn.lock().await;
+        let nanos = bytes
+            .saturating_mul(1_000_000_000)
+            .div_ceil(self.bytes_per_second.get());
+        tokio::time::sleep(Duration::from_nanos(nanos)).await;
+    }
+}
+
+#[derive(Debug)]
 pub struct WriteTarget<'a> {
     pub path: &'a Path,
     pub job: Uuid,
@@ -100,6 +128,7 @@ pub struct WriteTarget<'a> {
     pub size: u64,
     pub expected_crc32: Option<u32>,
     pub storage: &'a Storage,
+    pub rate_limit: Option<&'a DownloadRateLimit>,
 }
 
 impl WriteTarget<'_> {
@@ -133,6 +162,9 @@ impl WriteTarget<'_> {
                 .checked_add(count)
                 .filter(|total| *total <= self.size)
                 .ok_or(StageError::Size(self.size))?;
+            if let Some(rate_limit) = self.rate_limit {
+                rate_limit.wait(count).await;
+            }
             self.storage.check_write(self.job, self.volume, count)?;
             let chunk = buffer
                 .get(..usize::try_from(count).map_err(|_| StageError::Size(self.size))?)
